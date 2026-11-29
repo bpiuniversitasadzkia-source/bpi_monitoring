@@ -441,12 +441,135 @@ def halaman_login():
 # [SECTION 1 - ANGGOTA 2] PENULISAN & KOREKSI DATA KE GOOGLE SHEETS
 # ==============================================================================
 # >>> MULAI SECTION 1 (Ganti isi blok ini dengan kode Section 1)
+KOLOM_LOG = ["timestamp", "tanggal", "pertemuan_ke", "id_kelompok", "nim", "nama_mahasiswa", "status", "materi"]
+
+
+def _sekarang_wib() -> datetime:
+    from datetime import timedelta, timezone
+
+    try:
+        from zoneinfo import ZoneInfo
+
+        return datetime.now(ZoneInfo("Asia/Jakarta"))
+    except Exception:
+        return datetime.now(timezone(timedelta(hours=7)))
+
+
+def _peta_kolom(header):
+    """Posisi kolom (0-based) dari baris header, tahan terhadap pergeseran kolom."""
+    peta = {str(h).strip().lower(): i for i, h in enumerate(header)}
+    hilang = [k for k in KOLOM_LOG if k not in peta]
+    return peta, hilang
+
+
+def _sel(baris, idx) -> str:
+    return str(baris[idx]).strip() if idx < len(baris) else ""
+
+
 def simpan_absensi(id_klp, tgl: date, pert: int, materi: str, anggota: pd.DataFrame, status: dict):
-    return False, "Modul simpan_absensi (Section 1) belum diisi."
+    try:
+        pert = int(pert)
+        if anggota is None or anggota.empty:
+            return False, "Tidak ada anggota kelompok yang bisa disimpan."
+        status_kunci = {kunci_nim(k): v for k, v in (status or {}).items()}
+
+        ws = init_gsheets().worksheet("log_absensi")
+        with kunci_tulis():
+            nilai = ws.get_all_values()
+            if not nilai:
+                return False, "Header tab log_absensi kosong. Hubungi admin."
+            header = nilai[0]
+            peta, hilang = _peta_kolom(header)
+            if hilang:
+                return False, f"Kolom tidak ditemukan di log_absensi: {', '.join(hilang)}."
+
+            klp = str(id_klp).strip()
+            for baris in nilai[1:]:
+                if _sel(baris, peta["id_kelompok"]) == klp and ke_int(_sel(baris, peta["pertemuan_ke"])) == pert:
+                    return False, (
+                        f"Absensi pertemuan {pert} untuk kelompok {klp} sudah tersimpan. "
+                        "Gunakan tab Koreksi Absensi untuk mengubahnya."
+                    )
+
+            waktu = _sekarang_wib().strftime("%Y-%m-%d %H:%M:%S")
+            tanggal = tgl.strftime("%Y-%m-%d") if hasattr(tgl, "strftime") else str(tgl)
+            baru = []
+            for _, a in anggota.iterrows():
+                nim = str(a["nim"]).strip()
+                st_mhs = status_kunci.get(kunci_nim(nim), "Hadir")
+                if st_mhs not in STATUS_OPSI:
+                    return False, f"Status '{st_mhs}' untuk NIM {nim} tidak valid."
+                baris = [""] * len(header)
+                baris[peta["timestamp"]] = waktu
+                baris[peta["tanggal"]] = tanggal
+                baris[peta["pertemuan_ke"]] = pert
+                baris[peta["id_kelompok"]] = klp
+                baris[peta["nim"]] = nim
+                baris[peta["nama_mahasiswa"]] = str(a.get("nama_mahasiswa", "")).strip()
+                baris[peta["status"]] = st_mhs
+                baris[peta["materi"]] = (materi or "").strip()
+                baru.append(baris)
+
+            mulai = len(nilai) + 1
+            akhir = mulai + len(baru) - 1
+            if akhir > ws.row_count:
+                ws.add_rows(akhir - ws.row_count)
+            ws.update(values=baru, range_name=f"A{mulai}", value_input_option="RAW")
+
+        load_data.clear()
+        return True, ""
+    except Exception as e:
+        return False, f"Gagal menyimpan absensi: {e}"
 
 
 def simpan_koreksi(id_klp, pert: int, perubahan: dict, materi_baru: str):
-    return False, "Modul simpan_koreksi (Section 1) belum diisi."
+    try:
+        pert = int(pert)
+        perubahan = {kunci_nim(k): v for k, v in (perubahan or {}).items()}
+        for nim_k, st_baru in perubahan.items():
+            if st_baru not in STATUS_OPSI:
+                return False, f"Status '{st_baru}' tidak valid."
+        materi_baru = (materi_baru or "").strip()
+
+        ws = init_gsheets().worksheet("log_absensi")
+        with kunci_tulis():
+            nilai = ws.get_all_values()
+            if not nilai:
+                return False, "Header tab log_absensi kosong. Hubungi admin."
+            peta, hilang = _peta_kolom(nilai[0])
+            if hilang:
+                return False, f"Kolom tidak ditemukan di log_absensi: {', '.join(hilang)}."
+
+            klp = str(id_klp).strip()
+            baris_target = [
+                (no, baris)
+                for no, baris in enumerate(nilai[1:], start=2)
+                if _sel(baris, peta["id_kelompok"]) == klp and ke_int(_sel(baris, peta["pertemuan_ke"])) == pert
+            ]
+            if not baris_target:
+                return False, f"Absensi pertemuan {pert} untuk kelompok {klp} tidak ditemukan."
+
+            ada = {kunci_nim(_sel(b, peta["nim"])) for _, b in baris_target}
+            tak_ketemu = [k for k in perubahan if k not in ada]
+            if tak_ketemu:
+                return False, f"NIM tidak ada di pertemuan {pert}: {', '.join(tak_ketemu)}."
+
+            data = []
+            for no, baris in baris_target:
+                nim_k = kunci_nim(_sel(baris, peta["nim"]))
+                if nim_k in perubahan and perubahan[nim_k] != _sel(baris, peta["status"]):
+                    data.append({"range": rowcol_to_a1(no, peta["status"] + 1), "values": [[perubahan[nim_k]]]})
+                if materi_baru != _sel(baris, peta["materi"]):
+                    data.append({"range": rowcol_to_a1(no, peta["materi"] + 1), "values": [[materi_baru]]})
+
+            if not data:
+                return False, "Tidak ada perubahan yang perlu disimpan."
+            ws.batch_update(data, value_input_option="RAW")
+
+        load_data.clear()
+        return True, ""
+    except Exception as e:
+        return False, f"Gagal menyimpan koreksi: {e}"
 # <<< AKHIR SECTION 1
 
 
@@ -456,8 +579,148 @@ def simpan_koreksi(id_klp, pert: int, perubahan: dict, materi_baru: str):
 # >>> MULAI SECTION 2 (Ganti isi blok ini dengan kode Section 2)
 def halaman_pembina():
     auth = st.session_state.auth
-    header_user(f"Assalamu'alaikum, {auth['nama']}", f"Kelompok {auth['id_kelompok']}")
-    st.info("Halaman Pembina (Section 2) sedang dalam pengembangan.")
+    id_klp = str(auth["id_kelompok"]).strip()
+    header_user(f"Assalamu'alaikum, {auth['nama']}", f"Kelompok {id_klp}")
+    tampilkan_flash()
+
+    mhs = df_mhs[df_mhs["id_kelompok"] == id_klp] if not df_mhs.empty else pd.DataFrame()
+    if mhs.empty:
+        st.warning("Belum ada mahasiswa di kelompok ini. Hubungi koordinator.")
+        return
+    mhs = mhs.sort_values("nama_mahasiswa").reset_index(drop=True)
+    nama_map = dict(zip(mhs["nim"], mhs["nama_mahasiswa"]))
+
+    log = df_log[df_log["id_kelompok"] == id_klp].copy() if not df_log.empty else pd.DataFrame()
+    if not log.empty:
+        log["_p"] = pd.to_numeric(log["pertemuan_ke"], errors="coerce")
+        log = log.dropna(subset=["_p"])
+        log["_p"] = log["_p"].astype(int)
+    tersimpan = sorted(log["_p"].unique().tolist()) if not log.empty else []
+    pert_default = min((tersimpan[-1] if tersimpan else 0) + 1, MAX_PERTEMUAN)
+
+    tab_isi, tab_koreksi, tab_riwayat = st.tabs(["Isi Absensi", "Koreksi Absensi", "Riwayat"])
+
+    # ---------------------------------------------------------------- Isi Absensi
+    with tab_isi:
+        ver = st.session_state.setdefault("ver_absen", 0)
+        c1, c2 = st.columns(2)
+        tgl = c1.date_input("Tanggal", value=_sekarang_wib().date(), key=f"abs_tgl_{ver}")
+        pert = c2.number_input(
+            "Pertemuan ke", min_value=1, max_value=MAX_PERTEMUAN, value=pert_default, step=1, key=f"abs_pert_{ver}"
+        )
+        materi = st.text_input("Materi", placeholder="Materi yang dibahas", key=f"abs_materi_{ver}")
+
+        st.markdown("**Kehadiran**")
+        st.caption("Semua anggota otomatis Hadir. Pilih hanya yang tidak hadir.")
+        tidak_hadir = st.multiselect(
+            "Anggota yang tidak hadir",
+            options=list(nama_map.keys()),
+            format_func=lambda n: nama_map[n],
+            placeholder="Pilih anggota yang tidak hadir",
+            key=f"abs_tdk_{ver}",
+        )
+
+        status = {n: "Hadir" for n in nama_map}
+        for n in tidak_hadir:
+            status[n] = st.radio(
+                f"Alasan {nama_map[n]}",
+                STATUS_TIDAK_HADIR,
+                horizontal=True,
+                key=f"abs_alasan_{ver}_{n}",
+            )
+
+        hitung = {s: sum(1 for v in status.values() if v == s) for s in STATUS_OPSI}
+        st.info(
+            f"Total {len(status)} anggota — "
+            + " · ".join(f"{s}: {hitung[s]}" for s in STATUS_OPSI)
+        )
+
+        sudah_ada = int(pert) in tersimpan
+        if sudah_ada:
+            st.warning(f"Pertemuan {int(pert)} sudah tersimpan. Gunakan tab Koreksi Absensi untuk mengubahnya.")
+
+        if st.button("Simpan Absensi", type="primary", disabled=sudah_ada, key=f"abs_simpan_{ver}", **LEBAR):
+            with st.spinner("Menyimpan..."):
+                ok, pesan = simpan_absensi(id_klp, tgl, int(pert), materi.strip(), mhs, status)
+            if ok:
+                st.session_state["_flash"] = ("success", f"Absensi pertemuan {int(pert)} berhasil disimpan.")
+                st.session_state["ver_absen"] = ver + 1
+                st.rerun()
+            else:
+                st.error(pesan)
+
+    # ------------------------------------------------------------ Koreksi Absensi
+    with tab_koreksi:
+        if not tersimpan:
+            st.info("Belum ada absensi yang tersimpan untuk dikoreksi.")
+        else:
+            verk = st.session_state.setdefault("ver_koreksi", 0)
+            pilih = st.selectbox(
+                "Pertemuan yang dikoreksi",
+                tersimpan,
+                index=len(tersimpan) - 1,
+                format_func=lambda p: f"Pertemuan {p}",
+                key=f"kor_pert_{verk}",
+            )
+            baris = log[log["_p"] == pilih]
+            status_kini = dict(zip(baris["nim_key"], baris["status"].astype(str).str.strip()))
+            materi_kini = next((m for m in baris["materi"].astype(str).str.strip() if m and m != "nan"), "")
+
+            materi_baru = st.text_input("Materi", value=materi_kini, key=f"kor_materi_{verk}_{pilih}")
+
+            opsi = [n for n in nama_map if kunci_nim(n) in status_kini]
+            dipilih = st.multiselect(
+                "Anggota yang statusnya diubah",
+                options=opsi,
+                format_func=lambda n: f"{nama_map[n]} (saat ini: {status_kini.get(kunci_nim(n), '-')})",
+                placeholder="Pilih anggota",
+                key=f"kor_pilih_{verk}_{pilih}",
+            )
+            status_baru = None
+            if dipilih:
+                status_baru = st.radio(
+                    "Status baru", STATUS_OPSI, horizontal=True, key=f"kor_status_{verk}_{pilih}"
+                )
+
+            ada_perubahan = bool(dipilih) or materi_baru.strip() != materi_kini
+            if st.button(
+                "Simpan Koreksi",
+                type="primary",
+                disabled=not ada_perubahan,
+                key=f"kor_simpan_{verk}_{pilih}",
+                **LEBAR,
+            ):
+                perubahan = {n: status_baru for n in dipilih}
+                with st.spinner("Menyimpan..."):
+                    ok, pesan = simpan_koreksi(id_klp, int(pilih), perubahan, materi_baru.strip())
+                if ok:
+                    st.session_state["_flash"] = ("success", f"Koreksi pertemuan {int(pilih)} berhasil disimpan.")
+                    st.session_state["ver_koreksi"] = verk + 1
+                    st.rerun()
+                else:
+                    st.error(pesan)
+
+    # --------------------------------------------------------------------- Riwayat
+    with tab_riwayat:
+        if log.empty:
+            st.info("Belum ada riwayat pertemuan.")
+        else:
+            def _materi_pertama(s):
+                return next((m for m in s.astype(str).str.strip() if m and m != "nan"), "")
+
+            riwayat = (
+                log.groupby("_p")
+                .agg(
+                    Tanggal=("tanggal", "first"),
+                    Hadir=("status", lambda s: int((s.astype(str).str.strip().str.lower() == "hadir").sum())),
+                    Total=("status", "size"),
+                    Materi=("materi", _materi_pertama),
+                )
+                .reset_index()
+                .rename(columns={"_p": "Pertemuan"})
+                .sort_values("Pertemuan", ascending=False)
+            )
+            st.dataframe(riwayat, **LEBAR, hide_index=True)
 # <<< AKHIR SECTION 2
 
 
