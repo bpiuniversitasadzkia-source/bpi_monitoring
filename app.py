@@ -1,0 +1,523 @@
+import base64
+import hashlib
+import hmac
+import json
+import math
+import re
+import threading
+import time
+from datetime import date, datetime
+from pathlib import Path
+
+import gspread
+import numpy as np
+import pandas as pd
+import plotly.express as px
+import streamlit as st
+import streamlit.components.v1 as components
+from google.oauth2.service_account import Credentials
+from gspread.utils import rowcol_to_a1
+from PIL import Image
+from sklearn.linear_model import LinearRegression
+
+import asa
+
+# Streamlit >= 1.50 memakai width="stretch"; versi lama masih memakai use_container_width
+_VERSI = tuple(int(x) for x in re.findall(r"\d+", st.__version__)[:2])
+LEBAR = {"width": "stretch"} if _VERSI >= (1, 50) else {"use_container_width": True}
+
+# ==============================================================================
+# KONFIGURASI HALAMAN & TAMPILAN (DIKUNCI - JANGAN UBAH WARNA/CSS)
+# ==============================================================================
+LOGO_PATH = Path(__file__).parent / "logo.png"
+LOGO = Image.open(LOGO_PATH) if LOGO_PATH.exists() else None
+
+BIRU = "#1F6FB5"
+BIRU_TUA = "#14365D"
+BIRU_MUDA = "#F1F6FB"
+BIRU_GARIS = "#D6E4F2"
+PALET_TIER = [BIRU, "#2A9D8F", "#E0A100", "#D62828", "#7B4FA0"]
+
+st.set_page_config(
+    page_title="Absensi & Monitoring BPI",
+    page_icon=LOGO if LOGO is not None else "📋",
+    layout="centered",
+    initial_sidebar_state="collapsed",
+)
+
+st.markdown(
+    """
+    <style>
+    #MainMenu, footer, header[data-testid="stHeader"] {visibility: hidden;}
+    [data-testid="stSidebar"], [data-testid="collapsedControl"] {display: none;}
+    .block-container {padding-top: 1.6rem; max-width: 760px;}
+
+    h1, h2, h3, h4 {color: #14365D;}
+    .app-title {text-align: center; margin: 0.4rem 0 0.2rem 0; color: #14365D;}
+    .app-sub {text-align: center; color: #5b6b80; margin-bottom: 1.4rem;}
+    .login-rule {height: 3px; width: 56px; background: #1F6FB5; border-radius: 2px; margin: 0.6rem auto 0.9rem auto;}
+
+    div[data-testid="stForm"] {
+        border: 1px solid #D6E4F2; border-radius: 14px;
+        padding: 1.2rem 1.2rem 0.8rem 1.2rem; background: #FFFFFF;
+    }
+    div[data-testid="stExpander"] {border-color: #D6E4F2; border-radius: 12px;}
+    .stButton > button, .stFormSubmitButton > button, .stDownloadButton > button {
+        border-radius: 10px; font-weight: 600; min-height: 2.8rem;
+    }
+    .stButton > button[kind="secondary"], .stFormSubmitButton > button[kind="secondary"] {
+        border: 1px solid #1F6FB5; color: #1F6FB5; background: #FFFFFF;
+    }
+    div[data-testid="stMetric"] {
+        background: #F1F6FB; border: 1px solid #D6E4F2; border-radius: 12px; padding: 0.8rem 1rem;
+    }
+    div[data-testid="stMetricLabel"] {color: #5b6b80;}
+    div[data-testid="stMetricValue"] {color: #14365D;}
+    button[data-baseweb="tab"] {font-weight: 600;}
+    hr {border-color: #D6E4F2 !important;}
+    div[data-testid="stElementContainer"]:has(iframe[height="0"]), div[data-testid="stElementContainer"]:has(iframe[height="1"]) {height: 0; margin: 0; overflow: hidden;}
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+
+STATUS_OPSI = ["Hadir", "Izin", "Sakit", "Alpa"]
+STATUS_TIDAK_HADIR = ["Izin", "Sakit", "Alpa"]
+MAX_PERTEMUAN = 16
+
+COOKIE_SESI = "bpi_sesi"
+MASA_SESI_DETIK = 12 * 3600
+BATAS_GAGAL = 5
+JEDA_KUNCI_DETIK = 300
+
+
+# ==============================================================================
+# UTILITAS UMUM
+# ==============================================================================
+def aman_sama(a, b) -> bool:
+    return hmac.compare_digest(str(a).encode(), str(b).encode())
+
+
+def bersihkan_nim(s: pd.Series) -> pd.Series:
+    return s.astype(str).str.strip().str.replace(r"\.0$", "", regex=True)
+
+
+def kunci_nim(x) -> str:
+    return re.sub(r"\.0$", "", str(x).strip()).lstrip("0")
+
+
+def ke_int(x):
+    try:
+        return int(float(str(x).strip()))
+    except (ValueError, TypeError):
+        return None
+
+
+def kunci_nama(nama) -> str:
+    t = str(nama).strip().lower()
+    return re.sub(r"^(?:(?:ustadzah|ustadz|ustzh|ustz|ust|kak|pak|bapak|bu|ibu|dra|drs|dr|ir|prof|hj|h)\.?\s+)+", "", t)
+
+
+def urutkan_kelompok(df: pd.DataFrame) -> pd.DataFrame:
+    d = df.copy()
+    d["_k"] = d["nama_pembina"].map(kunci_nama)
+    if "nama_urut" in d.columns:
+        manual = d["nama_urut"].astype(str).str.strip().str.lower()
+        d["_k"] = np.where(manual != "", manual, d["_k"])
+    return d.sort_values(["_k", "id_kelompok"]).drop(columns="_k")
+
+
+# ==============================================================================
+# DATABASE (GOOGLE SHEETS)
+# ==============================================================================
+@st.cache_resource
+def init_gsheets():
+    scopes = [
+        "https://www.googleapis.com/auth/spreadsheets",
+        "https://www.googleapis.com/auth/drive",
+    ]
+    creds_dict = dict(st.secrets["gcp_service_account"])
+    creds_dict["private_key"] = creds_dict["private_key"].replace("\\n", "\n")
+    creds = Credentials.from_service_account_info(creds_dict, scopes=scopes)
+    client = gspread.authorize(creds)
+    return client.open("bpi_monitoring")
+
+
+@st.cache_resource
+def kunci_tulis() -> threading.Lock:
+    return threading.Lock()
+
+
+@st.cache_data(ttl=120, show_spinner="Mengambil data terbaru...")
+def load_data():
+    sh = init_gsheets()
+    df_kelompok = pd.DataFrame(sh.worksheet("master_kelompok").get_all_records())
+    df_mhs = pd.DataFrame(sh.worksheet("master_mahasiswa").get_all_records())
+    df_log = pd.DataFrame(sh.worksheet("log_absensi").get_all_records())
+
+    if not df_kelompok.empty:
+        df_kelompok["id_kelompok"] = df_kelompok["id_kelompok"].astype(str).str.strip()
+        df_kelompok["pin"] = df_kelompok["pin"].astype(str).str.strip()
+        if "hp" in df_kelompok.columns:
+            df_kelompok["hp"] = df_kelompok["hp"].astype(str).str.strip()
+    if not df_mhs.empty:
+        df_mhs["nim"] = bersihkan_nim(df_mhs["nim"])
+        df_mhs["nim_key"] = df_mhs["nim"].map(kunci_nim)
+        df_mhs["id_kelompok"] = df_mhs["id_kelompok"].astype(str).str.strip()
+    if not df_log.empty:
+        df_log["id_kelompok"] = df_log["id_kelompok"].astype(str).str.strip()
+        df_log["nim"] = bersihkan_nim(df_log["nim"])
+        df_log["nim_key"] = df_log["nim"].map(kunci_nim)
+    return df_kelompok, df_mhs, df_log
+
+
+# ==============================================================================
+# KEAMANAN: PEMBATASAN PERCOBAAN LOGIN & SESI TAHAN-REFRESH
+# ==============================================================================
+@st.cache_resource
+def _catatan_gagal():
+    return {"data": {}, "lock": threading.Lock()}
+
+
+def sisa_kunci(kunci: str) -> int:
+    c = _catatan_gagal()
+    with c["lock"]:
+        rec = c["data"].get(kunci)
+        if not rec:
+            return 0
+        return max(0, int(rec["sampai"] - time.time()))
+
+
+def catat_gagal(kunci: str) -> int:
+    c = _catatan_gagal()
+    with c["lock"]:
+        rec = c["data"].setdefault(kunci, {"n": 0, "sampai": 0})
+        if rec["sampai"] and rec["sampai"] < time.time():
+            rec["n"], rec["sampai"] = 0, 0
+        rec["n"] += 1
+        if rec["n"] >= BATAS_GAGAL:
+            rec["sampai"] = time.time() + JEDA_KUNCI_DETIK
+            rec["n"] = 0
+            return 0
+        return BATAS_GAGAL - rec["n"]
+
+
+def reset_gagal(kunci: str):
+    c = _catatan_gagal()
+    with c["lock"]:
+        c["data"].pop(kunci, None)
+
+
+def _kunci_sesi() -> bytes:
+    rahasia = st.secrets.get("session_secret", None)
+    if not rahasia:
+        kid = ""
+        try:
+            kid = str(st.secrets["gcp_service_account"].get("private_key_id", ""))
+        except Exception:
+            pass
+        rahasia = f"{st.secrets['admin_password']}|{kid}"
+    return str(rahasia).encode()
+
+
+def sidik(teks) -> str:
+    return hashlib.sha256(str(teks).encode()).hexdigest()[:12]
+
+
+def buat_token(data: dict) -> str:
+    data = {**data, "e": int(time.time()) + MASA_SESI_DETIK}
+    isi = base64.urlsafe_b64encode(json.dumps(data, separators=(",", ":")).encode()).decode().rstrip("=")
+    ttd = hmac.new(_kunci_sesi(), isi.encode(), hashlib.sha256).hexdigest()
+    return f"{isi}.{ttd}"
+
+
+def baca_token(token: str):
+    try:
+        isi, ttd = token.rsplit(".", 1)
+        harapan = hmac.new(_kunci_sesi(), isi.encode(), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(ttd, harapan):
+            return None
+        data = json.loads(base64.urlsafe_b64decode(isi + "=" * (-len(isi) % 4)))
+        if data.get("e", 0) < time.time():
+            return None
+        return data
+    except Exception:
+        return None
+
+
+def jalankan_perintah_cookie():
+    cmd = st.session_state.pop("_cookie_cmd", None)
+    if not cmd:
+        return
+    if cmd["aksi"] == "set":
+        nilai, umur = cmd["token"], MASA_SESI_DETIK
+    else:
+        nilai, umur = "", 0
+    html = f"""<script>
+    try {{
+      const p = window.parent;
+      const aman = p.location.protocol === 'https:' ? '; Secure' : '';
+      p.document.cookie = "{COOKIE_SESI}={nilai}; path=/; max-age={umur}; SameSite=Lax" + aman;
+    }} catch (e) {{}}
+    </script>"""
+    if hasattr(st, "iframe"):
+        st.iframe(html, height=1)
+    else:
+        components.html(html, height=0)
+
+
+def pulihkan_sesi(df_kelompok: pd.DataFrame):
+    if st.session_state.get("_sesi_dicek"):
+        return
+    st.session_state["_sesi_dicek"] = True
+    if st.session_state.auth is not None:
+        return
+    try:
+        token = st.context.cookies.get(COOKIE_SESI)
+    except Exception:
+        return
+    data = baca_token(token) if token else None
+    if not data:
+        return
+    if data.get("r") == "koordinator" and data.get("f") == sidik(st.secrets["admin_password"]):
+        st.session_state.auth = {"role": "koordinator", "nama": "Koordinator"}
+    elif data.get("r") == "pembina" and not df_kelompok.empty:
+        cocok = df_kelompok[df_kelompok["id_kelompok"] == data.get("i")]
+        if not cocok.empty and data.get("f") == sidik(cocok.iloc[0]["pin"]):
+            st.session_state.auth = {
+                "role": "pembina",
+                "id_kelompok": data["i"],
+                "nama": cocok.iloc[0]["nama_pembina"],
+            }
+
+
+def logout():
+    st.session_state.auth = None
+    st.session_state["_cookie_cmd"] = {"aksi": "hapus"}
+    st.rerun()
+
+
+# ==============================================================================
+# DATA AWAL & KOMPONEN UMUM
+# ==============================================================================
+if "auth" not in st.session_state:
+    st.session_state.auth = None
+
+try:
+    df_kelompok, df_mhs, df_log = load_data()
+except Exception as e:
+    st.error(
+        "Aplikasi belum bisa terhubung ke database. Coba muat ulang halaman ini. "
+        "Jika masih gagal, hubungi admin."
+    )
+    with st.expander("Detail teknis (untuk admin)"):
+        st.code(str(e))
+    st.stop()
+
+pulihkan_sesi(df_kelompok)
+
+
+def tampilkan_flash():
+    flash = st.session_state.pop("_flash", None)
+    if flash:
+        getattr(st, flash[0])(flash[1])
+
+
+def header_user(judul: str, subjudul: str):
+    c0, c1, c2, c3 = st.columns([1, 4.4, 1.6, 1.3], vertical_alignment="center")
+    with c0:
+        if LOGO is not None:
+            st.image(LOGO, **LEBAR)
+    with c1:
+        st.markdown(f"### {judul}")
+        st.caption(subjudul)
+    with c2:
+        if st.button("Segarkan", **LEBAR):
+            load_data.clear()
+            st.rerun()
+    with c3:
+        if st.button("Keluar", **LEBAR):
+            logout()
+    st.divider()
+
+
+# ==============================================================================
+# HALAMAN LOGIN
+# ==============================================================================
+def halaman_login():
+    if LOGO is not None:
+        _, tengah, _ = st.columns([2, 1.3, 2])
+        with tengah:
+            st.image(LOGO, **LEBAR)
+    st.markdown("<h1 class='app-title'>Absensi BPI</h1>", unsafe_allow_html=True)
+    st.markdown("<div class='login-rule'></div>", unsafe_allow_html=True)
+    st.markdown(
+        "<p class='app-sub'>Catat kehadiran halaqah dan pantau perkembangan kelompok.</p>",
+        unsafe_allow_html=True,
+    )
+
+    tab_pembina, tab_koor = st.tabs(["Masuk sebagai Pembina", "Masuk sebagai Koordinator"])
+
+    with tab_pembina:
+        if df_kelompok.empty:
+            st.warning("Data kelompok belum diisi. Hubungi koordinator.")
+        else:
+            urut = urutkan_kelompok(df_kelompok)
+            peta = {
+                f"{r.nama_pembina} (Kelompok {r.id_kelompok})": r.id_kelompok for r in urut.itertuples()
+            }
+            with st.form("form_login_pembina"):
+                st.markdown("Pilih nama Anda, lalu masukkan PIN.")
+                label = st.selectbox(
+                    "Nama Pembina",
+                    list(peta.keys()),
+                    index=None,
+                    placeholder="Ketik atau pilih nama Anda",
+                )
+                pin = st.text_input("PIN", type="password", max_chars=8, placeholder="Masukkan PIN Anda")
+                masuk = st.form_submit_button("Masuk", type="primary", **LEBAR)
+
+            if masuk:
+                if label is None:
+                    st.warning("Pilih nama Anda dulu.")
+                elif not pin.strip():
+                    st.warning("PIN belum diisi.")
+                else:
+                    id_klp = peta[label]
+                    kunci = f"pembina:{id_klp}"
+                    terkunci = sisa_kunci(kunci)
+                    row = df_kelompok[df_kelompok["id_kelompok"] == id_klp].iloc[0]
+                    if terkunci:
+                        st.error(
+                            f"Terlalu banyak percobaan salah. Coba lagi dalam {math.ceil(terkunci / 60)} menit, "
+                            "atau minta PIN ke koordinator."
+                        )
+                    elif aman_sama(pin.strip(), row["pin"]):
+                        reset_gagal(kunci)
+                        st.session_state.auth = {
+                            "role": "pembina",
+                            "id_kelompok": id_klp,
+                            "nama": row["nama_pembina"],
+                        }
+                        st.session_state["_cookie_cmd"] = {
+                            "aksi": "set",
+                            "token": buat_token({"r": "pembina", "i": id_klp, "f": sidik(row["pin"])}),
+                        }
+                        st.rerun()
+                    else:
+                        sisa = catat_gagal(kunci)
+                        if sisa:
+                            st.error(f"PIN salah. Sisa percobaan: {sisa}.")
+                        else:
+                            st.error("PIN salah 5 kali. Akun dikunci 5 menit.")
+
+    with tab_koor:
+        with st.form("form_login_koor"):
+            st.markdown("Khusus koordinator untuk melihat laporan keseluruhan.")
+            pwd = st.text_input("Password", type="password", placeholder="Masukkan password")
+            masuk_k = st.form_submit_button("Masuk", type="primary", **LEBAR)
+
+        if masuk_k:
+            kunci = "koordinator"
+            terkunci = sisa_kunci(kunci)
+            if not pwd:
+                st.warning("Password belum diisi.")
+            elif terkunci:
+                st.error(f"Terlalu banyak percobaan salah. Coba lagi dalam {math.ceil(terkunci / 60)} menit.")
+            elif aman_sama(pwd, st.secrets["admin_password"]):
+                reset_gagal(kunci)
+                st.session_state.auth = {"role": "koordinator", "nama": "Koordinator"}
+                st.session_state["_cookie_cmd"] = {
+                    "aksi": "set",
+                    "token": buat_token({"r": "koordinator", "f": sidik(st.secrets["admin_password"])}),
+                }
+                st.rerun()
+            else:
+                sisa = catat_gagal(kunci)
+                st.error(f"Password salah. Sisa percobaan: {sisa}." if sisa else "Password salah 5 kali. Dikunci 5 menit.")
+
+
+# ==============================================================================
+# [SECTION 1 - ANGGOTA 2] PENULISAN & KOREKSI DATA KE GOOGLE SHEETS
+# ==============================================================================
+# >>> MULAI SECTION 1 (Ganti isi blok ini dengan kode Section 1)
+def simpan_absensi(id_klp, tgl: date, pert: int, materi: str, anggota: pd.DataFrame, status: dict):
+    return False, "Modul simpan_absensi (Section 1) belum diisi."
+
+
+def simpan_koreksi(id_klp, pert: int, perubahan: dict, materi_baru: str):
+    return False, "Modul simpan_koreksi (Section 1) belum diisi."
+# <<< AKHIR SECTION 1
+
+
+# ==============================================================================
+# [SECTION 2 - ANGGOTA 2] HALAMAN & FORM INPUT PEMBINA
+# ==============================================================================
+# >>> MULAI SECTION 2 (Ganti isi blok ini dengan kode Section 2)
+def halaman_pembina():
+    auth = st.session_state.auth
+    header_user(f"Assalamu'alaikum, {auth['nama']}", f"Kelompok {auth['id_kelompok']}")
+    st.info("Halaman Pembina (Section 2) sedang dalam pengembangan.")
+# <<< AKHIR SECTION 2
+
+
+# ==============================================================================
+# [SECTION 3 - ANGGOTA 3] MODUL ASA: UPLOAD, VALIDASI & HASIL KELOMPOK
+# ==============================================================================
+@st.cache_data(show_spinner="Menganalisis dan membagi kelompok...")
+def jalankan_pipeline(df_siap, k_pilihan, min_n, max_n, target, gabung_gender):
+    return asa.jalankan_pembagian(df_siap, k_pilihan, min_n, max_n, target, gabung_gender)
+
+
+PENJELASAN_ASA = """
+**Tujuannya:** setiap kelompok dipegang pembina yang levelnya sesuai dengan kapabilitas anggotanya.
+
+1. **Segmentasi (K-Means).** Enam nilai ASA tiap mahasiswa distandarkan, lalu dikelompokkan oleh K-Means menjadi
+   beberapa *tier*. Tier 1 adalah kelompok dengan rata-rata skor tertinggi.
+2. **Validasi.** Sistem mengukur seberapa jelas pemisahan tier (silhouette) dan seberapa stabil hasilnya
+   (diulang pada sampel acak). Angkanya ada di tab *Kualitas Klaster*.
+3. **Pembagian kelompok.** Mahasiswa diurutkan per tier, lalu dipotong menjadi kelompok berukuran 10–13 orang dengan
+   algoritma optimasi yang menjaga agar satu kelompok sebisa mungkin hanya berisi satu tier. Ikhwan dan akhwat
+   dibagi terpisah.
+4. **Penyeimbangan.** Kelompok yang berada di tier yang sama dibuat setara dengan metode *snake draft*, jadi tidak ada
+   kelompok yang sengaja lebih kuat dari kelompok lain di tier itu.
+5. **Level pembina.** Tier 1 disarankan untuk dosen/pembina utama, tier terakhir untuk pembina pendamping.
+"""
+
+# >>> MULAI SECTION 3 (Ganti isi blok ini dengan kode Section 3)
+def blok_asa():
+    st.subheader("Pembagian Kelompok BPI (Penilaian ASA)")
+    st.info("Modul Pembagian Kelompok ASA (Section 3 & 4) sedang dalam pengembangan.")
+# <<< AKHIR SECTION 3
+
+
+# ==============================================================================
+# [SECTION 4 - ANGGOTA 3] MODUL ASA: VISUALISASI KLASTER & UNDUH CSV
+# ==============================================================================
+# >>> MULAI SECTION 4 (Ganti isi blok ini dengan kode Section 4)
+def _render_analisis_dan_unduh_asa(hasil, df_h, ringkas):
+    st.info("Tab Kualitas Klaster & Unduh CSV (Section 4) belum diisi.")
+# <<< AKHIR SECTION 4
+
+
+# ==============================================================================
+# [SECTION 5 - LEAD] DASHBOARD ANALITIK & TREN KOORDINATOR
+# ==============================================================================
+# >>> MULAI SECTION 5 (Ganti isi blok ini dengan kode Section 5)
+def halaman_koordinator():
+    header_user("Dashboard Koordinator", "Pantau kehadiran dan pembagian kelompok BPI")
+    st.info("Dashboard Koordinator (Section 5) sedang dalam pengembangan.")
+# <<< AKHIR SECTION 5
+
+
+# ==============================================================================
+# ROUTER UTAMA (DIKUNCI - JANGAN DIUBAH)
+# ==============================================================================
+auth = st.session_state.auth
+if auth is None:
+    halaman_login()
+elif auth["role"] == "pembina":
+    halaman_pembina()
+elif auth["role"] == "koordinator":
+    halaman_koordinator()
+jalankan_perintah_cookie()
