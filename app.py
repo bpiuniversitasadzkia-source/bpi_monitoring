@@ -765,11 +765,239 @@ def _render_analisis_dan_unduh_asa(hasil, df_h, ringkas):
 
 # ==============================================================================
 # [SECTION 5 - LEAD] DASHBOARD ANALITIK & TREN KOORDINATOR
-# ==============================================================================
-# >>> MULAI SECTION 5 (Ganti isi blok ini dengan kode Section 5)
 def halaman_koordinator():
     header_user("Dashboard Koordinator", "Pantau kehadiran dan pembagian kelompok BPI")
-    st.info("Dashboard Koordinator (Section 5) sedang dalam pengembangan.")
+    izin_sakit_sah = st.toggle("Izin dan Sakit dianggap kehadiran sah", value=True)
+
+    tab1, tab2, tab3, tab4 = st.tabs([
+        "Kondisi Kelompok", "Grafik", "Detail Kelompok", "Pembagian Kelompok (ASA)"
+    ])
+
+    # Siapkan data master dan log dengan kolom yang dipakai dashboard.
+    kolom_kelompok = ["id_kelompok", "nama_pembina", "hp"]
+    master_klp = df_kelompok.copy()
+    for kol in kolom_kelompok:
+        if kol not in master_klp.columns:
+            master_klp[kol] = ""
+    master_klp["id_kelompok"] = master_klp["id_kelompok"].astype(str).str.strip()
+    master_klp = urutkan_kelompok(master_klp)
+
+    log = df_log.copy()
+    if log.empty:
+        log = pd.DataFrame(columns=["id_kelompok", "nim", "status", "pertemuan", "tanggal", "materi"])
+    for kol, default in {
+        "id_kelompok": "", "nim": "", "status": "", "pertemuan": "",
+        "tanggal": "", "materi": ""
+    }.items():
+        if kol not in log.columns:
+            log[kol] = default
+    log["id_kelompok"] = log["id_kelompok"].astype(str).str.strip()
+    log["nim"] = bersihkan_nim(log["nim"])
+    log["status"] = log["status"].astype(str).str.strip().str.title()
+
+    # Gabungkan nama pembina dan HP ke setiap catatan absensi.
+    log = log.merge(
+        master_klp[kolom_kelompok].drop_duplicates("id_kelompok"),
+        on="id_kelompok", how="left"
+    )
+    log["nama_pembina"] = log["nama_pembina"].fillna("-")
+    log["hp"] = log["hp"].fillna("-")
+
+    # Jumlah anggota per kelompok menjadi penyebut persentase per pertemuan.
+    anggota = df_mhs.copy()
+    if anggota.empty:
+        jumlah_anggota = pd.Series(dtype=int)
+    else:
+        anggota["id_kelompok"] = anggota["id_kelompok"].astype(str).str.strip()
+        jumlah_anggota = anggota.groupby("id_kelompok")["nim"].nunique()
+
+    # Kolom pertemuan dipakai sebagai urutan waktu. Jika formatnya bukan angka,
+    # urutan kategori tetap dibuat konsisten.
+    kolom_pert = next((c for c in ["pertemuan", "pertemuan_ke", "ke"] if c in log.columns), "pertemuan")
+    log["_pert_label"] = log[kolom_pert].astype(str).str.strip()
+    log.loc[log["_pert_label"].isin(["", "nan", "None"]), "_pert_label"] = "Tidak diketahui"
+    log["_pert_num"] = pd.to_numeric(
+        log["_pert_label"].str.extract(r"(\\d+)", expand=False), errors="coerce"
+    )
+    label_unik = log["_pert_label"].drop_duplicates().tolist()
+    label_urut = sorted(
+        label_unik,
+        key=lambda x: (
+            0, float(log.loc[log["_pert_label"] == x, "_pert_num"].dropna().iloc[0])
+        ) if log.loc[log["_pert_label"] == x, "_pert_num"].notna().any() else (1, str(x))
+    )
+    peta_urut = {label: i + 1 for i, label in enumerate(label_urut)}
+    log["_x_pert"] = log["_pert_label"].map(peta_urut)
+
+    status_sah = ["Hadir", "Izin", "Sakit"] if izin_sakit_sah else ["Hadir"]
+    log["_sah"] = log["status"].isin(status_sah).astype(int)
+
+    if not log.empty:
+        agg_klp = (
+            log.groupby(["id_kelompok", "_pert_label", "_x_pert"], dropna=False)
+            .agg(jumlah_sah=("_sah", "sum"), jumlah_catatan=("nim", "nunique"))
+            .reset_index()
+        )
+        agg_klp["jumlah_anggota"] = agg_klp["id_kelompok"].map(jumlah_anggota).fillna(
+            agg_klp["jumlah_catatan"]
+        )
+        agg_klp["persen_kehadiran"] = np.where(
+            agg_klp["jumlah_anggota"] > 0,
+            agg_klp["jumlah_sah"] / agg_klp["jumlah_anggota"] * 100,
+            0
+        )
+    else:
+        agg_klp = pd.DataFrame(columns=[
+            "id_kelompok", "_pert_label", "_x_pert", "jumlah_sah",
+            "jumlah_catatan", "jumlah_anggota", "persen_kehadiran"
+        ])
+
+    # Ringkasan tren dan klasifikasi kondisi masing-masing kelompok.
+    ringkas_tren = []
+    for row in master_klp.itertuples(index=False):
+        id_klp = str(getattr(row, "id_kelompok"))
+        data_klp = agg_klp[agg_klp["id_kelompok"] == id_klp].sort_values("_x_pert")
+        rata = float(data_klp["persen_kehadiran"].mean()) if not data_klp.empty else 0.0
+        slope = None
+        if len(data_klp) >= 3:
+            model = LinearRegression()
+            model.fit(data_klp[["_x_pert"]], data_klp["persen_kehadiran"])
+            slope = float(model.coef_[0])
+
+        if rata < 65 or (slope is not None and slope <= -5.0):
+            kondisi = "🔴 Perlu evaluasi"
+        elif rata < 80 or (slope is not None and slope <= -2.0):
+            kondisi = "🟡 Perlu dipantau"
+        else:
+            kondisi = "🟢 Baik"
+
+        ringkas_tren.append({
+            "id_kelompok": id_klp,
+            "nama_pembina": getattr(row, "nama_pembina", "-"),
+            "hp": getattr(row, "hp", "-"),
+            "Jumlah Anggota": int(jumlah_anggota.get(id_klp, 0)),
+            "Rata-rata Kehadiran (%)": round(rata, 1),
+            "Slope (%/pertemuan)": round(slope, 2) if slope is not None else None,
+            "Status": kondisi
+        })
+    evaluasi = pd.DataFrame(ringkas_tren)
+    if not evaluasi.empty:
+        urutan_id = master_klp["id_kelompok"].tolist()
+        evaluasi["_urut"] = evaluasi["id_kelompok"].map(
+            {v: i for i, v in enumerate(urutan_id)}
+        )
+        evaluasi = evaluasi.sort_values("_urut").drop(columns="_urut").reset_index(drop=True)
+
+    with tab1:
+        total_klp = len(master_klp)
+        rata_semua = round(float(agg_klp["persen_kehadiran"].mean()), 1) if not agg_klp.empty else 0.0
+        n_evaluasi = int(evaluasi["Status"].str.contains("Perlu evaluasi").sum()) if not evaluasi.empty else 0
+        n_pantau = int(evaluasi["Status"].str.contains("Perlu dipantau").sum()) if not evaluasi.empty else 0
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("Total Kelompok", total_klp)
+        m2.metric("Rata-rata Kehadiran", f"{rata_semua:.1f}%")
+        m3.metric("Perlu Evaluasi", n_evaluasi)
+        m4.metric("Perlu Dipantau", n_pantau)
+        st.subheader("Evaluasi Keaktifan Kelompok")
+        if evaluasi.empty:
+            st.info("Belum ada data kelompok untuk ditampilkan.")
+        else:
+            st.dataframe(
+                evaluasi.rename(columns={"id_kelompok": "Kelompok"}),
+                hide_index=True, **LEBAR
+            )
+        st.caption(
+            "Slope dihitung dengan regresi linear jika tersedia minimal 3 pertemuan. "
+            "Nilai negatif menunjukkan tren kehadiran menurun."
+        )
+
+    with tab2:
+        st.subheader("Tren Kehadiran per Kelompok")
+        if agg_klp.empty:
+            st.info("Belum ada catatan absensi untuk dibuat grafik.")
+        else:
+            grafik = agg_klp.merge(
+                master_klp[["id_kelompok", "nama_pembina"]].drop_duplicates("id_kelompok"),
+                on="id_kelompok", how="left"
+            )
+            grafik["Kelompok"] = grafik["id_kelompok"] + " - " + grafik["nama_pembina"].fillna("-")
+            fig = px.line(
+                grafik, x="_x_pert", y="persen_kehadiran", color="Kelompok",
+                markers=True, hover_data=["_pert_label", "jumlah_sah", "jumlah_anggota"],
+                labels={
+                    "_x_pert": "Urutan Pertemuan",
+                    "persen_kehadiran": "Kehadiran (%)",
+                    "Kelompok": "Kelompok"
+                },
+                template="plotly_white"
+            )
+            fig.update_yaxes(range=[0, 100], ticksuffix="%")
+            fig.update_layout(legend_title_text="Kelompok", hovermode="x unified")
+            st.plotly_chart(fig, **LEBAR)
+
+    with tab3:
+        st.subheader("Detail Kehadiran Individu dan Materi")
+        daftar_id = master_klp["id_kelompok"].tolist()
+        if not daftar_id:
+            st.info("Belum ada kelompok yang terdaftar.")
+        else:
+            label_kelompok = {
+                f"{r.nama_pembina} — Kelompok {r.id_kelompok}": r.id_kelompok
+                for r in master_klp.itertuples(index=False)
+            }
+            pilihan = st.selectbox("Pilih Kelompok", list(label_kelompok.keys()), key="koor_pilih_kelompok")
+            id_pilih = label_kelompok[pilihan]
+            anggota_klp = anggota[anggota["id_kelompok"] == id_pilih].copy() if not anggota.empty else pd.DataFrame()
+            log_klp = log[log["id_kelompok"] == id_pilih].copy()
+
+            if not anggota_klp.empty:
+                anggota_klp["nim"] = bersihkan_nim(anggota_klp["nim"])
+                rekap = anggota_klp[["nim"] + (["nama_mahasiswa"] if "nama_mahasiswa" in anggota_klp.columns else [])].copy()
+                rekap = rekap.rename(columns={"nim": "NIM", "nama_mahasiswa": "Nama"})
+                hitung = log_klp.pivot_table(
+                    index="nim", columns="status", values="_pert_label",
+                    aggfunc="count", fill_value=0
+                )
+                for status in STATUS_OPSI:
+                    if status not in hitung.columns:
+                        hitung[status] = 0
+                hitung = hitung[STATUS_OPSI].rename(columns={
+                    "Hadir": "Hadir", "Izin": "Izin", "Sakit": "Sakit", "Alpa": "Alpa"
+                })
+                hitung.index = hitung.index.astype(str)
+                rekap = rekap.merge(
+                    hitung.reset_index().rename(columns={"nim": "NIM"}),
+                    on="NIM", how="left"
+                )
+                for status in STATUS_OPSI:
+                    rekap[status] = rekap[status].fillna(0).astype(int)
+                pembilang = rekap["Hadir"]
+                if izin_sakit_sah:
+                    pembilang = pembilang + rekap["Izin"] + rekap["Sakit"]
+                total_pert = max(1, len(label_urut))
+                rekap["Persen"] = (pembilang / total_pert * 100).round(1)
+                st.markdown("**Rekap Kehadiran Individu**")
+                st.dataframe(rekap, hide_index=True, **LEBAR)
+            else:
+                st.info("Data mahasiswa untuk kelompok ini belum tersedia.")
+
+            st.markdown("**Riwayat Materi per Pertemuan**")
+            if log_klp.empty:
+                st.info("Belum ada riwayat materi untuk kelompok ini.")
+            else:
+                kolom_riwayat = [
+                    c for c in ["_pert_label", "tanggal", "materi"]
+                    if c in log_klp.columns
+                ]
+                riwayat = (
+                    log_klp[kolom_riwayat].drop_duplicates()
+                    .sort_values("_pert_label", key=lambda x: x.map(peta_urut).fillna(999))
+                    .rename(columns={"_pert_label": "Pertemuan", "tanggal": "Tanggal", "materi": "Materi"})
+                )
+                st.dataframe(riwayat, hide_index=True, **LEBAR)
+
+    with tab4:
+        blok_asa()
 # <<< AKHIR SECTION 5
 
 
