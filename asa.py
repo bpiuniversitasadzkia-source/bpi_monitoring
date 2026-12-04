@@ -1,16 +1,16 @@
 """
-Mesin pembagian kelompok BPI berbasis nilai ASA.
+Mesin pembagian kelompok BPI berbasis profil penilaian ASA.
 
 Alur (pipeline):
   1. Pembersihan data      : header fleksibel, NIM sebagai teks, nilai kosong diisi median, duplikat dibuang.
-  2. Segmentasi K-Means    : 6 aspek ASA di-standarisasi (Z-score), lalu dikelompokkan menjadi k tier.
-                             Tier diurutkan dari rata-rata skor tertinggi (Tier 1) ke terendah.
+  2. Segmentasi K-Means    : 6 aspek ASA di-standarisasi (Z-score), lalu dikelompokkan menjadi k klaster profil.
+                             Setiap klaster dinamai otomatis berdasarkan karakteristik unggul dan area penguatannya.
   3. Validasi klaster      : elbow (inertia), silhouette, dan stabilitas (ARI antar-subsampel).
   4. Optimasi pembagian    : dynamic programming memotong urutan mahasiswa menjadi kelompok berukuran
-                             10-13 orang dengan "kemurnian tier" setinggi mungkin, sehingga satu kelompok
-                             sedapat mungkin hanya berisi satu tier (cocok dengan level pembina).
-  5. Penyeimbangan         : di dalam satu tier, anggota dibagi dengan metode snake draft supaya
-                             kelompok-kelompok dalam tier yang sama punya kualitas yang setara.
+                             10-13 orang dengan "kemurnian profil" setinggi mungkin agar pembina bisa
+                             menerapkan pola pendampingan yang seragam dan tepat sasaran.
+  5. Penyeimbangan         : di dalam satu klaster profil, anggota dibagi dengan metode snake draft supaya
+                             kelompok-kelompok dalam klaster yang sama punya komposisi yang setara.
 """
 import re
 
@@ -31,9 +31,6 @@ class DataASAError(ValueError):
     """Error yang pesannya aman ditampilkan langsung ke koordinator."""
 
 
-# ------------------------------------------------------------------------------
-# 1. PEMBERSIHAN DATA
-# ------------------------------------------------------------------------------
 def _buat_alias():
     alias = {
         "nama": "Nama",
@@ -59,7 +56,6 @@ ALIAS_KOLOM = _buat_alias()
 
 
 def deteksi_gender(teks):
-    """Kembalikan 'Ikhwan', 'Akhwat', atau None bila tidak dikenali."""
     t = str(teks).strip().lower()
     if t in ("", "nan", "none"):
         return None
@@ -71,7 +67,6 @@ def deteksi_gender(teks):
 
 
 def siapkan_data(df_raw):
-    """Bersihkan data unggahan. Mengembalikan (df_bersih, daftar_catatan)."""
     df = df_raw.copy()
     df.columns = [ALIAS_KOLOM.get(re.sub(r"\s+", " ", str(c).strip().lower()), str(c).strip()) for c in df.columns]
 
@@ -137,14 +132,10 @@ def template_csv():
     return pd.DataFrame(contoh, columns=kolom).to_csv(index=False)
 
 
-# ------------------------------------------------------------------------------
-# 2-3. K-MEANS & VALIDASI
-# ------------------------------------------------------------------------------
 def evaluasi_k(X_scaled, k_min=2, k_max=5):
-    """Elbow (inertia) dan silhouette untuk beberapa nilai k."""
     baris = []
     for k in range(k_min, min(k_max, len(X_scaled) - 1) + 1):
-        km = KMeans(n_clusters=k, random_state=SEED, n_init=10).fit(X_scaled)
+        km = KMeans(n_clusters=k, random_state=SEED, n_init=5).fit(X_scaled)
         baris.append(
             {
                 "k": k,
@@ -155,40 +146,64 @@ def evaluasi_k(X_scaled, k_min=2, k_max=5):
     return pd.DataFrame(baris)
 
 
-def stabilitas_klaster(X_scaled, k, n_ulang=10):
-    """Rata-rata ARI antara klaster penuh dan klaster dari subsampel 80% (1.0 = sangat stabil)."""
+def stabilitas_klaster(X_scaled, k, labels_acuan=None, n_ulang=5):
     n = len(X_scaled)
     if n < 15:
         return None
-    acuan = KMeans(n_clusters=k, random_state=SEED, n_init=10).fit_predict(X_scaled)
+    acuan = (
+        labels_acuan
+        if labels_acuan is not None
+        else KMeans(n_clusters=k, random_state=SEED, n_init=5).fit_predict(X_scaled)
+    )
     rng = np.random.RandomState(SEED)
     skor = []
+    ukuran_sub = max(k + 1, int(0.8 * n))
     for _ in range(n_ulang):
-        idx = rng.choice(n, size=max(k + 1, int(0.8 * n)), replace=False)
-        lab = KMeans(n_clusters=k, random_state=int(rng.randint(1_000_000)), n_init=5).fit_predict(X_scaled[idx])
+        idx = rng.choice(n, size=ukuran_sub, replace=False)
+        lab = KMeans(n_clusters=k, random_state=int(rng.randint(1_000_000)), n_init=3).fit_predict(X_scaled[idx])
         skor.append(adjusted_rand_score(acuan[idx], lab))
     return float(np.mean(skor))
 
 
-def nama_tier(rank, k):
-    if rank == 0:
-        return "Tier 1 (Lanjut)"
-    if rank == k - 1:
-        return f"Tier {k} (Dasar)"
-    return f"Tier {rank + 1} (Menengah)"
+def _deskripsi_klaster(centroid_df: pd.DataFrame) -> tuple[dict, dict]:
+    """
+    Buat nama profil & rekomendasi fokus pendampingan tiap klaster secara objektif
+    berdasarkan perbandingan skor rata-rata klaster terhadap rata-rata seluruh angkatan.
+    """
+    mean_all = centroid_df.mean(axis=0)
+    std_all = centroid_df.std(axis=0, ddof=0).replace(0, 1)
+
+    nama_map = {}
+    fokus_map = {}
+
+    for idx, (klaster_no, row) in enumerate(centroid_df.iterrows(), start=1):
+        z = (row - mean_all) / std_all
+        top2 = z.sort_values(ascending=False).index[:2].tolist()
+        low_aspek = z.idxmin()
+        low_val = row[low_aspek]
+        low_z = z[low_aspek]
+
+        if (row >= 80).all() and low_z >= -0.3:
+            karakter = "Unggul & Seimbang di Semua Aspek"
+            fokus = "Pengembangan Kepemimpinan, Kaderisasi & Tutor Sebaya"
+        elif low_val < 70 or low_z <= -0.7:
+            karakter = f"Unggul {top2[0]} & {top2[1]} (Penguatan {low_aspek})"
+            if low_aspek in ("Hadir", "Amalan"):
+                fokus = f"Pendampingan Intensif Komitmen & {low_aspek} Harian"
+            elif low_aspek in ("Posttest", "Roadmap"):
+                fokus = f"Pendalaman Materi, Diskusi & Evaluasi {low_aspek}"
+            else:
+                fokus = f"Pembinaan Interaktif untuk Meningkatkan {low_aspek}"
+        else:
+            karakter = f"Dominan {top2[0]} & {top2[1]}"
+            fokus = f"Menjaga Konsistensi & Optimalisasi {low_aspek}"
+
+        nama_map[klaster_no] = f"Klaster {idx} — {karakter}"
+        fokus_map[klaster_no] = fokus
+
+    return nama_map, fokus_map
 
 
-def level_pembina(rank, k):
-    if rank == 0:
-        return "Dosen / Pembina Utama"
-    if rank == k - 1:
-        return "Pembina Mahasiswa Pendamping"
-    return "Pembina Mahasiswa Senior"
-
-
-# ------------------------------------------------------------------------------
-# PROFIL INDIVIDU
-# ------------------------------------------------------------------------------
 def profil_individu(df):
     skor = df[FITUR_ASA].astype(float)
     mean = skor.mean()
@@ -208,7 +223,6 @@ def profil_individu(df):
         else:
             kurang.append("Relatif merata")
 
-        # Ambang peran relatif terhadap angkatan (persentil 70), bukan angka mati
         if all(row[a] >= q70[a] for a in ["Sikap", "Keaktifan", "Hadir"]):
             peran.append("Kandidat Ketua / Penggerak Kelompok")
         elif all(row[a] >= q70[a] for a in ["Posttest", "Roadmap"]):
@@ -225,24 +239,15 @@ def profil_individu(df):
     return out
 
 
-# ------------------------------------------------------------------------------
-# 4. OPTIMASI UKURAN KELOMPOK (DYNAMIC PROGRAMMING)
-# ------------------------------------------------------------------------------
-def partisi_ukuran(tiers, min_n=MIN_ANGGOTA, max_n=MAX_ANGGOTA, target=12):
-    """
-    Potong urutan mahasiswa (sudah terurut per tier) menjadi kelompok-kelompok berurutan.
-    Biaya = jumlah anggota 'asing' (beda tier dari mayoritas kelompok)
-          + 1000 per orang di luar rentang [min_n, max_n]  (praktis jadi batas keras)
-          + 0.01 * selisih ke ukuran target.
-    """
-    tiers = np.asarray(tiers, dtype=int)
-    n = len(tiers)
+def partisi_ukuran(klasters, min_n=MIN_ANGGOTA, max_n=MAX_ANGGOTA, target=12):
+    klasters = np.asarray(klasters, dtype=int)
+    n = len(klasters)
     if n == 0:
         return []
-    k = int(tiers.max()) + 1
+    k = int(klasters.max()) + 1
     pref = np.zeros((k, n + 1), dtype=int)
     for t in range(k):
-        pref[t, 1:] = np.cumsum(tiers == t)
+        pref[t, 1:] = np.cumsum(klasters == t)
 
     lo, hi = max(1, min_n - 6), max_n + 6
     INF = float("inf")
@@ -272,7 +277,6 @@ def partisi_ukuran(tiers, min_n=MIN_ANGGOTA, max_n=MAX_ANGGOTA, target=12):
 
 
 def snake_deal(anggota_terurut, kapasitas):
-    """Bagikan anggota (skor tinggi -> rendah) bolak-balik ke kelompok dengan kapasitas masing-masing."""
     G = len(kapasitas)
     out = [[] for _ in range(G)]
     it = iter(anggota_terurut)
@@ -295,18 +299,17 @@ def snake_deal(anggota_terurut, kapasitas):
 
 
 def _bagi_satu_gender(grp, k, min_n, max_n, target):
-    """Kembalikan list kelompok: tiap item = (daftar index df, tier dominan)."""
-    grp = grp.sort_values(["Tier_No", "Skor_Rata"], ascending=[True, False], kind="stable")
+    grp = grp.sort_values(["Klaster_No", "Skor_Rata"], ascending=[True, False], kind="stable")
     idxs = grp.index.to_numpy()
-    tiers = grp["Tier_No"].to_numpy()
+    klasters = grp["Klaster_No"].to_numpy()
     skor = grp["Skor_Rata"].to_numpy()
 
-    ukuran = partisi_ukuran(tiers, min_n, max_n, target)
+    ukuran = partisi_ukuran(klasters, min_n, max_n, target)
     potongan, pos = [], 0
     for u in ukuran:
         potongan.append(list(range(pos, pos + u)))
         pos += u
-    dominan = [int(np.bincount(tiers[p], minlength=k).argmax()) for p in potongan]
+    dominan = [int(np.bincount(klasters[p], minlength=k).argmax()) for p in potongan]
 
     hasil = [None] * len(potongan)
     g = 0
@@ -315,9 +318,8 @@ def _bagi_satu_gender(grp, k, min_n, max_n, target):
         while h + 1 < len(potongan) and dominan[h + 1] == dominan[g]:
             h += 1
         blok = list(range(g, h + 1))
-        # Anggota 'asing' di batas antar-tier tetap di kelompoknya agar kemurnian tier tidak rusak
-        tetap = {b: [p for p in potongan[b] if tiers[p] != dominan[g]] for b in blok}
-        inti = [p for b in blok for p in potongan[b] if tiers[p] == dominan[g]]
+        tetap = {b: [p for p in potongan[b] if klasters[p] != dominan[g]] for b in blok}
+        inti = [p for b in blok for p in potongan[b] if klasters[p] == dominan[g]]
         inti.sort(key=lambda p: -skor[p])
         kapasitas = [len(potongan[b]) - len(tetap[b]) for b in blok]
         dibagi = snake_deal(inti, kapasitas)
@@ -328,10 +330,7 @@ def _bagi_satu_gender(grp, k, min_n, max_n, target):
     return [([idxs[p] for p in anggota], dominan[b]) for b, anggota in enumerate(hasil)]
 
 
-# ------------------------------------------------------------------------------
-# PIPELINE UTAMA
-# ------------------------------------------------------------------------------
-def jalankan_pembagian(df, k_pilihan="3", min_n=MIN_ANGGOTA, max_n=MAX_ANGGOTA, target=12, gabung_gender=False):
+def jalankan_pembagian(df, k_pilihan="auto", min_n=MIN_ANGGOTA, max_n=MAX_ANGGOTA, target=12, gabung_gender=False):
     df = df.copy().reset_index(drop=True)
     n = len(df)
     if n < 6:
@@ -339,24 +338,32 @@ def jalankan_pembagian(df, k_pilihan="3", min_n=MIN_ANGGOTA, max_n=MAX_ANGGOTA, 
     if gabung_gender:
         df["Gender"] = "Umum"
 
-    # --- Segmentasi (seluruh angkatan sekaligus supaya tier sebanding antar-gender) ---
     X_scaled = StandardScaler().fit_transform(df[FITUR_ASA].astype(float).values)
     evaluasi = evaluasi_k(X_scaled)
     k_rekomendasi = int(evaluasi.loc[evaluasi["Silhouette"].idxmax(), "k"])
     k = k_rekomendasi if str(k_pilihan) == "auto" else int(k_pilihan)
     k = max(2, min(k, n - 1))
 
-    km = KMeans(n_clusters=k, random_state=SEED, n_init=10).fit(X_scaled)
+    km = KMeans(n_clusters=k, random_state=SEED, n_init=8).fit(X_scaled)
     df["Skor_Rata"] = df[FITUR_ASA].mean(axis=1)
+
+    # Urutkan nomor klaster berdasarkan rata-rata skor hanya agar nomor Klaster 1..k konsisten
     urutan = (
         df.assign(_c=km.labels_).groupby("_c")["Skor_Rata"].mean().sort_values(ascending=False).index.tolist()
     )
     rank = {c: r for r, c in enumerate(urutan)}
-    df["Tier_No"] = [rank[c] for c in km.labels_]
-    df["Tier_AI"] = df["Tier_No"].map(lambda r: nama_tier(r, k))
+    df["Klaster_No"] = [rank[c] for c in km.labels_]
+
+    centroid_raw = df.groupby("Klaster_No")[FITUR_ASA].mean().round(1).sort_index()
+    nama_map, fokus_map = _deskripsi_klaster(centroid_raw)
+
+    df["Profil_Klaster"] = df["Klaster_No"].map(nama_map)
+    centroid = centroid_raw.copy()
+    centroid.index = [nama_map[i] for i in centroid.index]
+    centroid.index.name = "Profil Klaster"
 
     sil = float(silhouette_score(X_scaled, km.labels_))
-    stab = stabilitas_klaster(X_scaled, k)
+    stab = stabilitas_klaster(X_scaled, k, labels_acuan=km.labels_)
 
     pca = PCA(n_components=2, random_state=SEED).fit(X_scaled)
     koordinat = pca.transform(X_scaled)
@@ -364,10 +371,9 @@ def jalankan_pembagian(df, k_pilihan="3", min_n=MIN_ANGGOTA, max_n=MAX_ANGGOTA, 
 
     df = profil_individu(df)
 
-    # --- Pembagian kelompok per gender ---
     df["Kelompok_BPI_Baru"] = ""
-    df["Tier_Dominan_Kelompok"] = ""
-    df["Level_Pembina_Disarankan"] = ""
+    df["Profil_Dominan_Kelompok"] = ""
+    df["Fokus_Pendampingan"] = ""
     kode = {"Ikhwan": "IKH", "Akhwat": "AKH", "Umum": "UMM"}
     peringatan = []
 
@@ -377,8 +383,8 @@ def jalankan_pembagian(df, k_pilihan="3", min_n=MIN_ANGGOTA, max_n=MAX_ANGGOTA, 
         for no, (anggota, dom) in enumerate(daftar, start=1):
             nama = f"BPI-{kode.get(gender, 'UMM')}-{no:02d}"
             df.loc[anggota, "Kelompok_BPI_Baru"] = nama
-            df.loc[anggota, "Tier_Dominan_Kelompok"] = nama_tier(dom, k)
-            df.loc[anggota, "Level_Pembina_Disarankan"] = level_pembina(dom, k)
+            df.loc[anggota, "Profil_Dominan_Kelompok"] = nama_map[dom]
+            df.loc[anggota, "Fokus_Pendampingan"] = fokus_map[dom]
             if not (min_n <= len(anggota) <= max_n):
                 peringatan.append(
                     f"{nama} berisi {len(anggota)} orang (di luar {min_n}-{max_n}) karena jumlah mahasiswa "
@@ -386,20 +392,17 @@ def jalankan_pembagian(df, k_pilihan="3", min_n=MIN_ANGGOTA, max_n=MAX_ANGGOTA, 
                 )
 
     ringkas = ringkas_kelompok(df)
-    campuran = int((ringkas["Kemurnian_Tier_%"] < 100).sum())
+    campuran = int((ringkas["Kemurnian_Profil_%"] < 100).sum())
     if campuran:
         peringatan.append(
-            f"{campuran} kelompok memuat anggota dari tier berbeda. Ini terjadi di batas antar-tier "
+            f"{campuran} kelompok memuat anggota dari profil klaster berbeda. Ini terjadi di batas antar-klaster "
             f"agar ukuran kelompok tetap {min_n}-{max_n} orang."
         )
     if sil < 0.25:
         peringatan.append(
-            f"Silhouette {sil:.2f} tergolong rendah: data ASA tidak punya kelompok alami yang tegas, "
-            "jadi tier lebih tepat dibaca sebagai segmentasi (tingkat kapabilitas), bukan kelompok yang benar-benar terpisah."
+            f"Silhouette {sil:.2f} tergolong rendah: pemisahan alami antar-mahasiswa tidak terlalu tajam, "
+            "sehingga klaster lebih tepat dibaca sebagai pemetaan kecenderungan profil."
         )
-
-    centroid = df.groupby("Tier_AI")[FITUR_ASA].mean().round(1)
-    centroid = centroid.loc[sorted(centroid.index, key=lambda s: int(re.search(r"\d+", s).group()))]
 
     return {
         "hasil": df,
@@ -418,31 +421,27 @@ def jalankan_pembagian(df, k_pilihan="3", min_n=MIN_ANGGOTA, max_n=MAX_ANGGOTA, 
 def ringkas_kelompok(df):
     baris = []
     for nama, g in df.groupby("Kelompok_BPI_Baru"):
-        tier_dom = g["Tier_Dominan_Kelompok"].iloc[0]
+        profil_dom = g["Profil_Dominan_Kelompok"].iloc[0]
         baris.append(
             {
                 "Kelompok": nama,
                 "Gender": g["Gender"].iloc[0],
-                "Tier_Dominan": tier_dom,
-                "Level_Pembina": g["Level_Pembina_Disarankan"].iloc[0],
+                "Profil_Dominan": profil_dom,
+                "Fokus_Pendampingan": g["Fokus_Pendampingan"].iloc[0],
                 "Jumlah": len(g),
                 "Rata_Skor": round(g["Skor_Rata"].mean(), 1),
                 "Std_Skor": round(g["Skor_Rata"].std(ddof=0), 1),
-                "Kemurnian_Tier_%": round((g["Tier_AI"] == tier_dom).mean() * 100, 0),
+                "Kemurnian_Profil_%": round((g["Profil_Klaster"] == profil_dom).mean() * 100, 0),
                 "Penggerak": int(g["Rekomendasi_Peran"].str.startswith("Kandidat Ketua").sum()),
                 "Tutor": int(g["Rekomendasi_Peran"].str.startswith("Tutor Sebaya").sum()),
             }
         )
     out = pd.DataFrame(baris)
-    out["_t"] = out["Tier_Dominan"].str.extract(r"(\d+)").astype(int)
+    out["_t"] = out["Profil_Dominan"].str.extract(r"(\d+)").astype(int)
     return out.sort_values(["_t", "Gender", "Kelompok"]).drop(columns="_t").reset_index(drop=True)
 
 
-# ------------------------------------------------------------------------------
-# FORMAT EKSPOR
-# ------------------------------------------------------------------------------
 def format_master_mahasiswa(df, prodi_lookup=None):
-    """Format siap tempel ke tab master_mahasiswa."""
     prodi = df["Prodi"].fillna("") if "Prodi" in df.columns else pd.Series("", index=df.index)
     if prodi_lookup:
         isi = df["NIM"].astype(str).str.lstrip("0").map(prodi_lookup).fillna("")
@@ -459,14 +458,13 @@ def format_master_mahasiswa(df, prodi_lookup=None):
 
 
 def format_master_kelompok(ringkas):
-    """Kerangka master_kelompok: pembina, PIN, dan HP diisi manual oleh koordinator."""
     return pd.DataFrame(
         {
             "id_kelompok": ringkas["Kelompok"],
             "nama_pembina": "",
             "pin": "",
             "hp": "",
-            "level_pembina_disarankan": ringkas["Level_Pembina"],
+            "fokus_pendampingan": ringkas["Fokus_Pendampingan"],
             "gender": ringkas["Gender"],
         }
     )
