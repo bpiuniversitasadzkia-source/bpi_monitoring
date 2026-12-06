@@ -464,6 +464,8 @@ def format_master_kelompok(ringkas):
             "nama_pembina": "",
             "pin": "",
             "hp": "",
+            "nim_ketua": "",
+            "pin_ketua": "",
             "fokus_pendampingan": ringkas["Fokus_Pendampingan"],
             "gender": ringkas["Gender"],
         }

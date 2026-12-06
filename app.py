@@ -258,6 +258,17 @@ def load_data():
         df_kelompok["pin"] = df_kelompok["pin"].astype(str).str.strip()
         if "hp" in df_kelompok.columns:
             df_kelompok["hp"] = df_kelompok["hp"].astype(str).str.strip()
+        if "nim_ketua" in df_kelompok.columns:
+            df_kelompok["nim_ketua"] = bersihkan_nim(df_kelompok["nim_ketua"])
+            df_kelompok["nim_ketua_key"] = df_kelompok["nim_ketua"].map(kunci_nim)
+        else:
+            df_kelompok["nim_ketua"] = ""
+            df_kelompok["nim_ketua_key"] = ""
+        if "pin_ketua" in df_kelompok.columns:
+            df_kelompok["pin_ketua"] = df_kelompok["pin_ketua"].astype(str).str.strip()
+        else:
+            df_kelompok["pin_ketua"] = ""
+
     if not df_mhs.empty:
         df_mhs["nim"] = bersihkan_nim(df_mhs["nim"])
         df_mhs["nim_key"] = df_mhs["nim"].map(kunci_nim)
@@ -364,6 +375,14 @@ def jalankan_perintah_cookie():
         components.html(html, height=0)
 
 
+def _nama_ketua_dari_nim(nim_key: str) -> str:
+    if not df_mhs.empty and nim_key:
+        m = df_mhs[df_mhs["nim_key"] == nim_key]
+        if not m.empty:
+            return str(m.iloc[0]["nama_mahasiswa"]).strip()
+    return "Ketua Kelompok"
+
+
 def pulihkan_sesi(df_kelompok: pd.DataFrame):
     if st.session_state.get("_sesi_dicek"):
         return
@@ -387,6 +406,15 @@ def pulihkan_sesi(df_kelompok: pd.DataFrame):
                 "id_kelompok": data["i"],
                 "nama": cocok.iloc[0]["nama_pembina"],
             }
+    elif data.get("r") == "ketua" and not df_kelompok.empty:
+        cocok = df_kelompok[df_kelompok["id_kelompok"] == data.get("i")]
+        if not cocok.empty and str(cocok.iloc[0]["pin_ketua"]).strip():
+            if data.get("f") == sidik(cocok.iloc[0]["pin_ketua"]):
+                st.session_state.auth = {
+                    "role": "ketua",
+                    "id_kelompok": data["i"],
+                    "nama": _nama_ketua_dari_nim(cocok.iloc[0]["nim_ketua_key"]),
+                }
 
 
 def logout():
@@ -454,7 +482,55 @@ def halaman_login():
         unsafe_allow_html=True,
     )
 
-    tab_pembina, tab_koor = st.tabs(["Masuk sebagai Pembina", "Masuk sebagai Koordinator"])
+    tab_ketua, tab_pembina, tab_koor = st.tabs(["Ketua Kelompok", "Pembina", "Koordinator"])
+
+    with tab_ketua:
+        with st.form("form_login_ketua"):
+            st.markdown("Masukkan NIM ketua kelompok dan PIN untuk mencatat kehadiran.")
+            nim_input = st.text_input("NIM Ketua", placeholder="Contoh: 2210001")
+            pin_ketua = st.text_input("PIN", type="password", max_chars=8, placeholder="Masukkan PIN Ketua")
+            masuk_ketua = st.form_submit_button("Masuk", type="primary", **LEBAR)
+
+        if masuk_ketua:
+            nim_k = kunci_nim(nim_input)
+            pin_k = pin_ketua.strip()
+            if not nim_k:
+                st.warning("NIM belum diisi.")
+            elif not pin_k:
+                st.warning("PIN belum diisi.")
+            else:
+                kunci = f"ketua:{nim_k}"
+                terkunci = sisa_kunci(kunci)
+                cocok = (
+                    df_kelompok[df_kelompok["nim_ketua_key"] == nim_k]
+                    if not df_kelompok.empty
+                    else pd.DataFrame()
+                )
+                if terkunci:
+                    st.error(
+                        f"Terlalu banyak percobaan salah. Coba lagi dalam {math.ceil(terkunci / 60)} menit, "
+                        "atau hubungi pembina/koordinator."
+                    )
+                elif cocok.empty or not str(cocok.iloc[0]["pin_ketua"]).strip():
+                    catat_gagal(kunci)
+                    st.error("NIM tidak terdaftar sebagai ketua kelompok atau PIN ketua belum diatur.")
+                elif aman_sama(pin_k, cocok.iloc[0]["pin_ketua"]):
+                    reset_gagal(kunci)
+                    row = cocok.iloc[0]
+                    id_klp = str(row["id_kelompok"]).strip()
+                    st.session_state.auth = {
+                        "role": "ketua",
+                        "id_kelompok": id_klp,
+                        "nama": _nama_ketua_dari_nim(nim_k),
+                    }
+                    st.session_state["_cookie_cmd"] = {
+                        "aksi": "set",
+                        "token": buat_token({"r": "ketua", "i": id_klp, "f": sidik(row["pin_ketua"])}),
+                    }
+                    st.rerun()
+                else:
+                    sisa = catat_gagal(kunci)
+                    st.error(f"PIN salah. Sisa percobaan: {sisa}." if sisa else "PIN salah 5 kali. Dikunci 5 menit.")
 
     with tab_pembina:
         if df_kelompok.empty:
@@ -667,18 +743,19 @@ def simpan_koreksi(id_klp, pert: int, perubahan: dict, materi_baru: str):
         return False, f"Gagal menyimpan koreksi: {e}"
 
 
-def ganti_pin(id_klp, pin_baru: str):
+def ganti_pin(id_klp, pin_baru: str, kolom_pin: str = "pin"):
     try:
         pin_baru = str(pin_baru).strip()
+        kolom_pin = str(kolom_pin).strip().lower()
         ws = init_gsheets().worksheet("master_kelompok")
         with kunci_tulis():
             nilai = ws.get_all_values()
             if not nilai:
                 return False, "Tab master_kelompok kosong. Hubungi admin."
             header = [str(h).strip().lower() for h in nilai[0]]
-            if "id_kelompok" not in header or "pin" not in header:
-                return False, "Kolom id_kelompok / pin tidak ditemukan di master_kelompok."
-            i_id, i_pin = header.index("id_kelompok"), header.index("pin")
+            if "id_kelompok" not in header or kolom_pin not in header:
+                return False, f"Kolom id_kelompok / {kolom_pin} tidak ditemukan di master_kelompok."
+            i_id, i_pin = header.index("id_kelompok"), header.index(kolom_pin)
             for no, baris in enumerate(nilai[1:], start=2):
                 if _sel(baris, i_id) == str(id_klp).strip():
                     ws.update(
@@ -819,7 +896,7 @@ def tampil_ketidakhadiran(rekap: pd.DataFrame, log_klp: pd.DataFrame, anggota: p
 
 
 # ==============================================================================
-# [SECTION 2 - ANGGOTA 2] HALAMAN PEMBINA (LAZY RENDER + FRAGMENT)
+# [SECTION 2 - ANGGOTA 2] HALAMAN PEMBINA & KETUA KELOMPOK (LAZY RENDER + FRAGMENT)
 # ==============================================================================
 @FRAGMENT
 def _frag_koreksi_pembina(id_klp: str, tersimpan: list, log: pd.DataFrame, nama_map: dict):
@@ -869,7 +946,9 @@ def _frag_koreksi_pembina(id_klp: str, tersimpan: list, log: pd.DataFrame, nama_
 def halaman_pembina():
     auth = st.session_state.auth
     id_klp = str(auth["id_kelompok"]).strip()
-    header_user(f"Assalamu'alaikum, {auth['nama']}", f"Kelompok {id_klp}")
+    is_ketua = auth.get("role") == "ketua"
+    subjudul = f"Kelompok {id_klp} (Ketua Kelompok)" if is_ketua else f"Kelompok {id_klp}"
+    header_user(f"Assalamu'alaikum, {auth['nama']}", subjudul)
     tampilkan_flash()
 
     mhs = df_mhs[df_mhs["id_kelompok"] == id_klp] if not df_mhs.empty else pd.DataFrame()
@@ -884,13 +963,11 @@ def halaman_pembina():
     tersimpan = sorted(log["_p"].unique().tolist())
     pert_default = min((tersimpan[-1] if tersimpan else 0) + 1, MAX_PERTEMUAN)
 
-    menu = _pilih_navigasi(
-        ["Ringkasan", "Isi Absensi", "Tidak Hadir", "Koreksi", "Akun"],
-        key="nav_pembina",
-    )
+    opsi_menu = ["Isi Absensi", "Akun"] if is_ketua else ["Ringkasan", "Isi Absensi", "Tidak Hadir", "Koreksi", "Akun"]
+    menu = _pilih_navigasi(opsi_menu, key=f"nav_{auth['role']}")
     st.divider()
 
-    if menu == "Ringkasan":
+    if menu == "Ringkasan" and not is_ketua:
         pert = ringkas_pertemuan(log)
         if pert.empty:
             st.info("Belum ada pertemuan yang tercatat. Buka menu **Isi Absensi** untuk memulai.")
@@ -936,7 +1013,12 @@ def halaman_pembina():
         )
         sudah_ada = int(pert_ke) in tersimpan
         if sudah_ada:
-            st.warning(f"Pertemuan {int(pert_ke)} sudah tersimpan. Gunakan menu **Koreksi** untuk mengubahnya.")
+            pesan_kunci = (
+                f"Pertemuan {int(pert_ke)} sudah tersimpan. Hubungi pembina jika ada kesalahan input."
+                if is_ketua
+                else f"Pertemuan {int(pert_ke)} sudah tersimpan. Gunakan menu **Koreksi** untuk mengubahnya."
+            )
+            st.warning(pesan_kunci)
 
         with st.form(f"form_absen_{ver}"):
             materi = st.text_input("Materi", placeholder="Materi yang dibahas", key=f"abs_materi_{ver}")
@@ -959,14 +1041,14 @@ def halaman_pembina():
             else:
                 st.error(pesan)
 
-    elif menu == "Tidak Hadir":
+    elif menu == "Tidak Hadir" and not is_ketua:
         if log.empty:
             st.info("Belum ada absensi yang tersimpan.")
         else:
             rekap = rekap_mahasiswa(mhs, log)
             tampil_ketidakhadiran(rekap, log, mhs)
 
-    elif menu == "Koreksi":
+    elif menu == "Koreksi" and not is_ketua:
         _frag_koreksi_pembina(id_klp, tersimpan, log, nama_map)
 
     elif menu == "Akun":
@@ -981,14 +1063,17 @@ def halaman_pembina():
 
         if kirim_p:
             lama, baru, ulang = lama.strip(), baru.strip(), ulang.strip()
-            kunci = f"gantipin:{id_klp}"
+            kol_pin = "pin_ketua" if is_ketua else "pin"
+            role_tok = "ketua" if is_ketua else "pembina"
+            kunci = f"gantipin:{role_tok}:{id_klp}"
             row = df_kelompok[df_kelompok["id_kelompok"] == id_klp].iloc[0]
+            pin_sekarang = str(row[kol_pin]).strip()
             terkunci = sisa_kunci(kunci)
             if not lama or not baru or not ulang:
                 st.warning("Semua kolom harus diisi.")
             elif terkunci:
                 st.error(f"Terlalu banyak percobaan salah. Coba lagi dalam {math.ceil(terkunci / 60)} menit.")
-            elif not aman_sama(lama, row["pin"]):
+            elif not aman_sama(lama, pin_sekarang):
                 sisa = catat_gagal(kunci)
                 st.error(f"PIN lama salah. Sisa percobaan: {sisa}." if sisa else "PIN lama salah 5 kali. Dikunci 5 menit.")
             elif len(baru) < 4:
@@ -999,12 +1084,12 @@ def halaman_pembina():
                 st.warning("PIN baru harus berbeda dari PIN lama.")
             else:
                 with st.spinner("Menyimpan..."):
-                    ok, pesan = ganti_pin(id_klp, baru)
+                    ok, pesan = ganti_pin(id_klp, baru, kolom_pin=kol_pin)
                 if ok:
                     reset_gagal(kunci)
                     st.session_state["_cookie_cmd"] = {
                         "aksi": "set",
-                        "token": buat_token({"r": "pembina", "i": id_klp, "f": sidik(baru)}),
+                        "token": buat_token({"r": role_tok, "i": id_klp, "f": sidik(baru)}),
                     }
                     st.session_state["_flash"] = ("success", "PIN berhasil diganti. Gunakan PIN baru saat masuk berikutnya.")
                     st.session_state["ver_pin"] = vp + 1
@@ -1771,7 +1856,7 @@ def halaman_koordinator():
 auth = st.session_state.auth
 if auth is None:
     halaman_login()
-elif auth["role"] == "pembina":
+elif auth["role"] in ("pembina", "ketua"):
     halaman_pembina()
 elif auth["role"] == "koordinator":
     halaman_koordinator()
