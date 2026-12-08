@@ -884,15 +884,15 @@ def tampil_ketidakhadiran(rekap: pd.DataFrame, log_klp: pd.DataFrame, anggota: p
         **LEBAR,
         column_config={"Kapan tidak hadir": st.column_config.TextColumn("Kapan tidak hadir", width="large")},
     )
-    with st.expander("Lihat rincian per tanggal"):
-        d = log_klp[log_klp["status"].isin(STATUS_TIDAK_HADIR)].copy()
-        nama_nim = dict(zip(anggota["nim_key"], anggota["nama_mahasiswa"]))
-        d["Nama"] = [nama_nim.get(k, n) for k, n in zip(d["nim_key"], d["nama_mahasiswa"])]
-        d["Tanggal"] = d["_tgl"].map(fmt_tgl)
-        d = d.sort_values(["_tgl", "_p", "Nama"])
-        d = d.rename(columns={"_p": "Pertemuan", "status": "Status", "materi": "Materi"})
-        d["Materi"] = d["Materi"].replace("", "-")
-        st.dataframe(d[["Tanggal", "Pertemuan", "Nama", "Status", "Materi"]], hide_index=True, **LEBAR)
+    # with st.expander("Lihat rincian per tanggal"):
+    #     d = log_klp[log_klp["status"].isin(STATUS_TIDAK_HADIR)].copy()
+    #     nama_nim = dict(zip(anggota["nim_key"], anggota["nama_mahasiswa"]))
+    #     d["Nama"] = [nama_nim.get(k, n) for k, n in zip(d["nim_key"], d["nama_mahasiswa"])]
+    #     d["Tanggal"] = d["_tgl"].map(fmt_tgl)
+    #     d = d.sort_values(["_tgl", "_p", "Nama"])
+    #     d = d.rename(columns={"_p": "Pertemuan", "status": "Status", "materi": "Materi"})
+    #     d["Materi"] = d["Materi"].replace("", "-")
+    #     st.dataframe(d[["Tanggal", "Pertemuan", "Nama", "Status", "Materi"]], hide_index=True, **LEBAR)
 
 
 # ==============================================================================
@@ -1099,9 +1099,9 @@ def halaman_pembina():
 
 
 # ==============================================================================
-# [SECTION 3 & 4 - ANGGOTA 3] MODUL ASA (PROFILING KLASTER + FRAGMENT + ST.FORM)
+# [SECTION 3 & 4 - ANGGOTA 3] MODUL ASA (PEMBAGIAN KELOMPOK RINGKAS)
 # ==============================================================================
-@st.cache_data(show_spinner="Menganalisis pola profil dan membagi kelompok...")
+@st.cache_data(show_spinner="Menganalisis dan membagi kelompok...")
 def jalankan_pipeline(df_siap, k_pilihan, min_n, max_n, target, gabung_gender):
     return asa.jalankan_pembagian(df_siap, k_pilihan, min_n, max_n, target, gabung_gender)
 
@@ -1116,177 +1116,14 @@ def _siapkan_csv_asa(df_h: pd.DataFrame, ringkas: pd.DataFrame):
 
 
 PENJELASAN_ASA = """
-**Tujuannya:** mengelompokkan mahasiswa berdasarkan kemiripan profil karakter dan kebutuhan pembinaan, bukan memeringkat tingkat kepintaran.
-
-1. **Pemetaan Profil (K-Means).** Enam nilai ASA tiap mahasiswa distandarkan, lalu model mendeteksi pola kemiripan secara otomatis dan menamai tiap klaster sesuai aspek unggul serta area yang perlu dikuatkan.
-2. **Validasi Klaster.** Sistem mengukur kejelasan pemisahan klaster (*Silhouette Score*) dan stabilitasnya pada sampel acak (*Adjusted Rand Index*).
-3. **Pembagian Kelompok Homogen.** Mahasiswa dengan profil kebutuhan yang serupa dikelompokkan bersama (ukuran 10–13 orang, ikhwan dan akhwat terpisah) agar pembina bisa menerapkan strategi pendampingan yang fokus dan seragam.
-4. **Penyeimbangan.** Kelompok dalam profil klaster yang sama diseimbangkan menggunakan *snake draft*.
-5. **Fokus Pendampingan.** Setiap kelompok dilengkapi rekomendasi pendekatan utama untuk pembina tanpa membatasi jenjang pembina.
+**Tujuannya:** mengelompokkan mahasiswa berdasarkan kemiripan 6 nilai ASA menggunakan K-Means (`Klaster-1` s.d. `Klaster-n`), lalu membaginya menjadi kelompok berukuran 10–13 orang (ikhwan dan akhwat terpisah) yang diseimbangkan dengan *snake draft*.
 """
-
-
-def _render_analisis_dan_unduh_asa(hasil, df_h, ringkas):
-    st.markdown("#### Kualitas pemetaan profil ASA")
-    q1, q2, q3 = st.columns(3)
-    q1.metric("Silhouette score", f"{hasil['silhouette']:.3f}")
-    stabilitas = hasil.get("stabilitas")
-    q2.metric("Stabilitas ARI", "Belum tersedia" if stabilitas is None else f"{stabilitas:.3f}")
-    q3.metric("Jumlah klaster", hasil["k"], help=f"Rekomendasi otomatis: {hasil['k_rekomendasi']} klaster")
-
-    if stabilitas is None:
-        st.caption("Stabilitas ARI belum dihitung karena jumlah data kurang dari 15 mahasiswa.")
-    st.caption(
-        "Silhouette mendekati 1 menunjukkan pemisahan pola antar-klaster lebih tegas. "
-        "ARI mendekati 1 menunjukkan pola klaster relatif stabil saat diuji pada subsampel acak."
-    )
-
-    sub = _pilih_navigasi(
-        ["Visualisasi Klaster", "Evaluasi K-Means", "Profil & Ringkasan", "Unduh Data"],
-        key="nav_sub_asa",
-    )
-
-    if sub == "Visualisasi Klaster":
-        st.markdown("**Sebaran mahasiswa berdasarkan dua komponen PCA**")
-        fig_pca = px.scatter(
-            df_h,
-            x="PC1",
-            y="PC2",
-            color="Profil_Klaster",
-            symbol="Gender",
-            hover_name="Nama",
-            hover_data={
-                "NIM": True,
-                "Skor_Rata": ":.1f",
-                "Kelompok_BPI_Baru": True,
-                "PC1": False,
-                "PC2": False,
-            },
-            title="Peta Sebaran Profil ASA (PCA)",
-            labels={"PC1": "Komponen utama 1", "PC2": "Komponen utama 2", "Profil_Klaster": "Profil Klaster", "Gender": "Gender"},
-            color_discrete_sequence=PALET_TIER,
-        )
-        fig_pca.update_layout(legend=dict(orientation="h", y=-0.25), margin=dict(l=10, r=10, t=55, b=10))
-        st.plotly_chart(fig_pca, **LEBAR)
-        var = hasil.get("pca_var", [0, 0])
-        st.caption(
-            f"Dua komponen PCA menjelaskan {sum(var) * 100:.1f}% variasi data "
-            f"(PC1 {var[0] * 100:.1f}% dan PC2 {var[1] * 100:.1f}%)."
-        )
-
-        st.markdown("**Karakteristik rata-rata enam aspek pada setiap klaster**")
-        centroid = hasil["centroid"].reset_index().melt(
-            id_vars="Profil Klaster", var_name="Aspek ASA", value_name="Rata-rata"
-        )
-        fig_centroid = px.bar(
-            centroid,
-            x="Aspek ASA",
-            y="Rata-rata",
-            color="Profil Klaster",
-            barmode="group",
-            color_discrete_sequence=PALET_TIER,
-            title="Perbandingan karakteristik nilai tiap klaster",
-        )
-        fig_centroid.update_layout(yaxis_range=[0, 100], legend=dict(orientation="h", y=-0.25), margin=dict(l=10, r=10, t=55, b=10))
-        st.plotly_chart(fig_centroid, **LEBAR)
-
-    elif sub == "Evaluasi K-Means":
-        evaluasi = hasil["evaluasi_k"].copy()
-        st.markdown("**Perbandingan kandidat jumlah klaster (k)**")
-        st.dataframe(evaluasi, **LEBAR, hide_index=True)
-        if not evaluasi.empty:
-            e1, e2 = st.columns(2)
-            with e1:
-                fig_inertia = px.line(
-                    evaluasi, x="k", y="Inertia", markers=True,
-                    title="Metode Elbow (Inertia)", labels={"k": "Jumlah klaster (k)", "Inertia": "Inertia"},
-                )
-                fig_inertia.update_traces(line_color=BIRU)
-                st.plotly_chart(fig_inertia, **LEBAR)
-            with e2:
-                fig_sil = px.line(
-                    evaluasi, x="k", y="Silhouette", markers=True,
-                    title="Silhouette tiap kandidat k", labels={"k": "Jumlah klaster (k)", "Silhouette": "Silhouette"},
-                )
-                fig_sil.update_traces(line_color=BIRU)
-                st.plotly_chart(fig_sil, **LEBAR)
-            st.info(
-                f"Jumlah klaster yang digunakan: {hasil['k']}. "
-                f"Rekomendasi otomatis berdasarkan silhouette tertinggi: {hasil['k_rekomendasi']}."
-            )
-
-    elif sub == "Profil & Ringkasan":
-        st.markdown("**Rata-rata nilai enam aspek per klaster profil**")
-        st.dataframe(hasil["centroid"], **LEBAR)
-        st.markdown("**Ringkasan kelompok hasil optimasi**")
-        st.dataframe(ringkas, **LEBAR, hide_index=True)
-        ukuran = ringkas[["Kelompok", "Jumlah"]].copy()
-        fig_ukuran = px.bar(
-            ukuran, x="Kelompok", y="Jumlah", color="Kelompok",
-            title="Jumlah anggota setiap kelompok",
-            labels={"Kelompok": "Kelompok BPI", "Jumlah": "Jumlah mahasiswa"},
-        )
-        fig_ukuran.update_layout(showlegend=False, margin=dict(l=10, r=10, t=55, b=10))
-        st.plotly_chart(fig_ukuran, **LEBAR)
-
-        with st.expander("Lihat profil seluruh mahasiswa"):
-            kolom_profil = [
-                "Nama", "NIM", "Gender", "Skor_Rata", "Profil_Klaster", "Kelompok_BPI_Baru",
-                "Aspek_Unggul", "Fokus_Penguatan", "Rekomendasi_Peran",
-            ]
-            st.dataframe(df_h[kolom_profil], **LEBAR, hide_index=True)
-
-    elif sub == "Unduh Data":
-        st.markdown("**Unduh hasil analisis**")
-        st.caption("File CSV menggunakan encoding UTF-8 dengan BOM agar lebih mudah dibuka di Microsoft Excel.")
-        hasil_csv, ringkas_csv, master_mhs_csv, master_klp_csv = _siapkan_csv_asa(df_h, ringkas)
-
-        d1, d2 = st.columns(2)
-        with d1:
-            st.download_button(
-                "Unduh hasil lengkap mahasiswa",
-                data=hasil_csv,
-                file_name="hasil_analisis_asa_mahasiswa.csv",
-                mime="text/csv",
-                **LEBAR,
-                key="unduh_hasil_asa_mahasiswa",
-            )
-            st.download_button(
-                "Unduh format master_mahasiswa",
-                data=master_mhs_csv,
-                file_name="master_mahasiswa_baru.csv",
-                mime="text/csv",
-                **LEBAR,
-                key="unduh_master_mhs_asa",
-            )
-        with d2:
-            st.download_button(
-                "Unduh ringkasan kelompok",
-                data=ringkas_csv,
-                file_name="ringkasan_kelompok_bpi.csv",
-                mime="text/csv",
-                **LEBAR,
-                key="unduh_ringkas_asa",
-            )
-            st.download_button(
-                "Unduh format master_kelompok",
-                data=master_klp_csv,
-                file_name="master_kelompok_baru.csv",
-                mime="text/csv",
-                **LEBAR,
-                key="unduh_master_klp_asa",
-            )
-
-        st.info(
-            "Kolom nama pembina, PIN, dan HP pada master_kelompok memang dikosongkan "
-            "agar koordinator bebas memasangkan pembina ke kelompok mana saja sesuai fokus pendampingannya."
-        )
 
 
 @FRAGMENT
 def blok_asa():
-    st.subheader("Pembagian Kelompok BPI (Pemetaan Profil ASA)")
-    st.caption("Unggah data penilaian ASA untuk memetakan pola karakter mahasiswa dan membentuk kelompok BPI.")
+    st.subheader("Pembagian Kelompok BPI (K-Means ASA)")
+    st.caption("Unggah data penilaian ASA untuk mengelompokkan mahasiswa dan membentuk kelompok BPI.")
 
     with st.expander("Panduan format data dan cara kerja", expanded=False):
         st.markdown(PENJELASAN_ASA)
@@ -1366,7 +1203,7 @@ def blok_asa():
         c1, c2, c3 = st.columns(3)
         with c1:
             pilihan_klaster = st.selectbox(
-                "Jumlah klaster profil",
+                "Jumlah klaster",
                 options=["auto", "2", "3", "4", "5"],
                 index=0,
                 format_func=lambda x: "Otomatis (silhouette terbaik)" if x == "auto" else f"{x} klaster",
@@ -1389,7 +1226,7 @@ def blok_asa():
                 key="asa_gabung_gender",
                 help="Jika tidak dicentang, pembagian dilakukan terpisah berdasarkan gender.",
             )
-        jalankan_btn = st.form_submit_button("Jalankan Pemetaan & Pembagian Kelompok", type="primary", **LEBAR)
+        jalankan_btn = st.form_submit_button("Jalankan Pembagian Kelompok", type="primary", **LEBAR)
 
     if jalankan_btn:
         if min_n > max_n:
@@ -1398,13 +1235,13 @@ def blok_asa():
         if not min_n <= target_n <= max_n:
             st.warning("Target anggota berada di luar rentang minimal–maksimal. Sistem tetap menggunakan target tersebut sebagai preferensi optimasi.")
         try:
-            with st.spinner("Mendeteksi pola profil K-Means dan mengoptimalkan kelompok..."):
+            with st.spinner("Mengelompokkan K-Means dan menyusun kelompok..."):
                 hasil = jalankan_pipeline(
                     df_siap, pilihan_klaster, int(min_n), int(max_n), int(target_n), gabung_gender
                 )
             st.session_state["hasil_analisis_asa"] = hasil
             st.session_state["sumber_analisis_asa"] = unggahan.name
-            st.success("Pemetaan profil dan pembagian kelompok berhasil dijalankan.")
+            st.success("Pembagian kelompok berhasil dijalankan.")
         except Exception as e:
             st.error(f"Analisis gagal dijalankan: {e}")
             return
@@ -1414,42 +1251,107 @@ def blok_asa():
         df_h = hasil["hasil"]
         ringkas = hasil["ringkas"]
         st.divider()
-        st.markdown("#### Hasil pembagian kelompok")
+
         a, b, c, d = st.columns(4)
         a.metric("Jumlah kelompok", len(ringkas))
         b.metric("Mahasiswa terbagi", len(df_h))
-        c.metric("Klaster profil", hasil["k"])
+        c.metric("Jumlah klaster", hasil["k"])
         d.metric("Silhouette", f"{hasil['silhouette']:.3f}")
-        st.caption(f"Sumber analisis: {st.session_state.get('sumber_analisis_asa', unggahan.name)}")
 
         if hasil.get("peringatan"):
             with st.expander(f"Catatan analisis ({len(hasil['peringatan'])})", expanded=False):
                 for pesan in hasil["peringatan"]:
                     st.warning(pesan)
 
-        mode_asa = _pilih_navigasi(["Daftar Kelompok", "Analisis & Unduhan"], key="nav_hasil_asa")
-        if mode_asa == "Daftar Kelompok":
-            st.dataframe(
-                ringkas,
+        # 1. Daftar Kelompok
+        st.markdown("#### 1. Daftar Kelompok")
+        st.dataframe(
+            ringkas,
+            **LEBAR,
+            hide_index=True,
+            column_config={
+                "Rata_Skor": st.column_config.NumberColumn("Rata-rata skor", format="%.1f"),
+                "Std_Skor": st.column_config.NumberColumn("Sebaran skor", format="%.1f"),
+                "Kemurnian_Klaster_%": st.column_config.NumberColumn("Kemurnian klaster (%)", format="%.0f"),
+            },
+        )
+        daftar_kelompok = ringkas["Kelompok"].tolist()
+        if daftar_kelompok:
+            pilih_kelompok = st.selectbox("Lihat anggota kelompok", daftar_kelompok, key="pilih_detail_kelompok_asa")
+            anggota = df_h[df_h["Kelompok_BPI_Baru"] == pilih_kelompok]
+            kolom_anggota = ["Nama", "NIM", "Gender", "Klaster", "Skor_Rata"] + asa.FITUR_ASA + ["Rekomendasi_Peran"]
+            st.dataframe(anggota[kolom_anggota], **LEBAR, hide_index=True)
+
+        st.divider()
+
+        # 2. Perbandingan Karakteristik Tiap Klaster
+        st.markdown("#### 2. Perbandingan Karakteristik Tiap Klaster")
+        centroid_melt = hasil["centroid"].reset_index().melt(
+            id_vars="Klaster", var_name="Aspek ASA", value_name="Rata-rata"
+        )
+        fig_centroid = px.bar(
+            centroid_melt,
+            x="Aspek ASA",
+            y="Rata-rata",
+            color="Klaster",
+            barmode="group",
+            color_discrete_sequence=PALET_TIER,
+        )
+        fig_centroid.update_layout(
+            yaxis_range=[0, 100],
+            legend=dict(orientation="h", y=-0.22),
+            margin=dict(l=10, r=10, t=20, b=10),
+        )
+        st.plotly_chart(fig_centroid, **LEBAR)
+
+        st.divider()
+
+        # 3. Rata-rata Nilai Enam Aspek per Klaster Profil
+        st.markdown("#### 3. Rata-rata Nilai Enam Aspek per Klaster Profil")
+        st.dataframe(hasil["centroid"], **LEBAR)
+
+        st.divider()
+
+        # 4. Unduh Data
+        st.markdown("#### 4. Unduh Data")
+        st.caption("File CSV menggunakan encoding UTF-8 dengan BOM agar rapi saat dibuka di Microsoft Excel.")
+        hasil_csv, ringkas_csv, master_mhs_csv, master_klp_csv = _siapkan_csv_asa(df_h, ringkas)
+
+        d1, d2 = st.columns(2)
+        with d1:
+            st.download_button(
+                "Unduh hasil lengkap mahasiswa",
+                data=hasil_csv,
+                file_name="hasil_analisis_asa_mahasiswa.csv",
+                mime="text/csv",
                 **LEBAR,
-                hide_index=True,
-                column_config={
-                    "Rata_Skor": st.column_config.NumberColumn("Rata-rata skor", format="%.1f"),
-                    "Std_Skor": st.column_config.NumberColumn("Sebaran skor", format="%.1f"),
-                    "Kemurnian_Profil_%": st.column_config.NumberColumn("Kemurnian profil (%)", format="%.0f"),
-                },
+                key="unduh_hasil_asa_mahasiswa",
             )
-            daftar_kelompok = ringkas["Kelompok"].tolist()
-            if daftar_kelompok:
-                pilih_kelompok = st.selectbox("Lihat anggota kelompok", daftar_kelompok, key="pilih_detail_kelompok_asa")
-                anggota = df_h[df_h["Kelompok_BPI_Baru"] == pilih_kelompok]
-                kolom_anggota = [
-                    "Nama", "NIM", "Gender", "Profil_Klaster", "Skor_Rata",
-                    "Aspek_Unggul", "Fokus_Penguatan", "Rekomendasi_Peran",
-                ]
-                st.dataframe(anggota[kolom_anggota], **LEBAR, hide_index=True)
-        else:
-            _render_analisis_dan_unduh_asa(hasil, df_h, ringkas)
+            st.download_button(
+                "Unduh format master_mahasiswa",
+                data=master_mhs_csv,
+                file_name="master_mahasiswa_baru.csv",
+                mime="text/csv",
+                **LEBAR,
+                key="unduh_master_mhs_asa",
+            )
+        with d2:
+            st.download_button(
+                "Unduh ringkasan kelompok",
+                data=ringkas_csv,
+                file_name="ringkasan_kelompok_bpi.csv",
+                mime="text/csv",
+                **LEBAR,
+                key="unduh_ringkas_asa",
+            )
+            st.download_button(
+                "Unduh format master_kelompok",
+                data=master_klp_csv,
+                file_name="master_kelompok_baru.csv",
+                mime="text/csv",
+                **LEBAR,
+                key="unduh_master_klp_asa",
+            )
 
 
 # ==============================================================================
@@ -1795,15 +1697,15 @@ def halaman_koordinator():
             n_mati = int((status_df["rank"] == 0).sum())
             st.markdown(_html_ringkasan(n_ok, n_cek, n_mati), unsafe_allow_html=True)
 
-            if n_mati:
-                nama_mati = ", ".join(
-                    f"{r.pembina} (Kel. {r.id})" for r in status_df[status_df["rank"] == 0].itertuples(index=False)
-                )
-                st.error(f"Kelompok tidak aktif: {nama_mati}")
-            elif n_cek:
-                st.warning("Ada kelompok yang perlu dicek. Lihat daftar di bawah.")
-            else:
-                st.success("Semua kelompok berjalan dengan baik. Alhamdulillah.")
+            # if n_mati:
+            #     nama_mati = ", ".join(
+            #         f"{r.pembina} (Kel. {r.id})" for r in status_df[status_df["rank"] == 0].itertuples(index=False)
+            #     )
+            #     st.error(f"Kelompok tidak aktif: {nama_mati}")
+            # elif n_cek:
+            #     st.warning("Ada kelompok yang perlu dicek. Lihat daftar di bawah.")
+            # else:
+            #     st.success("Semua kelompok berjalan dengan baik. Alhamdulillah.")
 
             hanya = st.checkbox("Tampilkan hanya kelompok yang perlu perhatian", value=False)
             tampil = status_df.sort_values(["rank", "id"]).reset_index(drop=True)
@@ -1813,6 +1715,61 @@ def halaman_koordinator():
             if tampil.empty:
                 st.info("Tidak ada kelompok yang perlu perhatian.")
             else:
+                tampil["Label"] = [f"{p} ({i})" for p, i in zip(tampil["pembina"], tampil["id"])]
+                peta_warna = {
+                    "Aktif": HIJAU,
+                    "Selesai": BIRU,
+                    "Perlu dicek": KUNING,
+                    "Tidak aktif": MERAH,
+                }
+
+                fig = px.scatter(
+                    tampil,
+                    x="Pertemuan",
+                    y="Kehadiran",
+                    color="Status",
+                    text="id",
+                    hover_name="Label",
+                    hover_data={
+                        "Status": True,
+                        "Pertemuan": True,
+                        "Kehadiran": ":.0f",
+                        "Terakhir": True,
+                        "Alasan": True,
+                        "id": False,
+                    },
+                    color_discrete_map=peta_warna,
+                    title="Peta Keaktifan & Kehadiran Kelompok BPI",
+                    labels={
+                        "Pertemuan": "Jumlah Pertemuan Terlaksana",
+                        "Kehadiran": "Rata-rata Kehadiran (%)",
+                    },
+                )
+                fig.update_traces(
+                    marker=dict(size=14, line=dict(width=1.5, color="#FFFFFF")),
+                    textposition="top center",
+                    textfont=dict(size=11, color=BIRU_TUA),
+                )
+                # Garis batas ambang kehadiran minimal (70%)
+                fig.add_hline(
+                    y=AMBANG_HADIR,
+                    line_dash="dash",
+                    line_color=MERAH,
+                    annotation_text=f"Batas minimal hadir ({AMBANG_HADIR}%)",
+                    annotation_position="bottom right",
+                )
+                fig.update_layout(
+                    xaxis=dict(range=[-0.8, MAX_PERTEMUAN + 0.8], dtick=2),
+                    yaxis=dict(range=[-5, 108]),
+                    legend=dict(orientation="h", y=-0.22),
+                    margin=dict(l=10, r=10, t=55, b=10),
+                )
+                st.plotly_chart(fig, **LEBAR)
+                st.caption(
+                    "Kelompok yang berada di area kiri atau di bawah garis putus-putus merah menunjukkan "
+                    "pertemuan tertinggal atau kehadiran rendah. Arahkan kursor/ketuk titik untuk melihat detail & alasan."
+                )
+                
                 tabel = pd.DataFrame(
                     {
                         "Kelompok": [f"{p} (Kel. {i})" for p, i in zip(tampil["pembina"], tampil["id"])],
